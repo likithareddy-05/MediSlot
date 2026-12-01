@@ -48,6 +48,7 @@ import os
 import random
 import re
 import time
+import secrets
 from datetime import datetime, timezone
 from urllib.parse import unquote
 from time import monotonic as _monotonic
@@ -449,7 +450,9 @@ def reschedule(patient_id, appointment_id, body):
     if problem:
         raise ApiError(*problem)
 
-    name = f"appt-{appointment_id}-{int(time.time() * 1000)}"
+    # Unique per request: the name identifies the reschedule record that counts towards the limit, and
+    # two requests in the same millisecond must never share it (Step Functions also requires unique names).
+    name = f"appt-{appointment_id}-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
     started = _sfn().start_execution(
         stateMachineArn=os.environ["RESCHEDULE_STATE_MACHINE_ARN"], name=name,
         input=json.dumps({"appointment_id": str(appointment_id), "patient_id": int(patient_id),

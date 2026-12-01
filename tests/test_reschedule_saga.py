@@ -56,6 +56,16 @@ class SuccessTests(SagaHarness):
         self.assertEqual((status, body["code"]), (409, "RESCHEDULE_LIMIT_REACHED"))
         self.assertEqual(self.row()["slot_id"], third)
 
+    def test_reschedules_in_the_same_millisecond_are_counted_separately(self):
+        from unittest import mock
+        import booking_domain as bd
+        third = self.add_slot(capacity=2, hours_ahead=120)
+        with mock.patch.object(bd.time, "time", lambda: 1796126541.957):  # a fast runner: same clock reading
+            self.assertEqual(self.reschedule(self.target)[0], 200)
+            self.assertEqual(self.reschedule(third)[0], 200)
+            status, body = self.reschedule(self.original)
+        self.assertEqual((status, body.get("code")), (409, "RESCHEDULE_LIMIT_REACHED"))
+
     def test_limit_is_configurable(self):
         self.settings["maxres"] = "1"
         self.assertEqual(self.reschedule()[0], 200)

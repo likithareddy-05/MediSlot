@@ -56,6 +56,76 @@ def _cmp(value):
     return float(value) if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool) else value
 
 
+# DynamoDB reserved words (AWS docs, "Reserved words in DynamoDB"). A plain attribute name in an
+# expression must not be one of them; real DynamoDB rejects it with a ValidationException.
+RESERVED_WORDS = frozenset("""
+    ABORT ABSOLUTE ACTION ADD AFTER AGENT AGGREGATE ALL ALLOCATE ALTER ANALYZE AND ANY ARCHIVE ARE ARRAY AS
+    ASC ASCII ASENSITIVE ASSERTION ASYMMETRIC AT ATOMIC ATTACH ATTRIBUTE AUTH AUTHORIZATION AUTHORIZE AUTO
+    AVG BACK BACKUP BASE BATCH BEFORE BEGIN BETWEEN BIGINT BINARY BIT BLOB BLOCK BOOLEAN BOTH BREADTH BUCKET
+    BULK BY BYTE CALL CALLED CALLING CAPACITY CASCADE CASCADED CASE CAST CATALOG CHAR CHARACTER CHECK CLASS
+    CLOB CLOSE CLUSTER CLUSTERED CLUSTERING CLUSTERS COALESCE COLLATE COLLATION COLLECTION COLUMN COLUMNS
+    COMBINE COMMENT COMMIT COMPACT COMPILE COMPRESS CONDITION CONFLICT CONNECT CONNECTION CONSISTENCY
+    CONSISTENT CONSTRAINT CONSTRAINTS CONSTRUCTOR CONSUMED CONTINUE CONVERT COPY CORRESPONDING COUNT COUNTER
+    CREATE CROSS CUBE CURRENT CURSOR CYCLE DATA DATABASE DATE DATETIME DAY DEALLOCATE DEC DECIMAL DECLARE
+    DEFAULT DEFERRABLE DEFERRED DEFINE DEFINED DEFINITION DELETE DELIMITED DEPTH DEREF DESC DESCRIBE
+    DESCRIPTOR DETACH DETERMINISTIC DIAGNOSTICS DIRECTORIES DISABLE DISCONNECT DISTINCT DISTRIBUTE DO DOMAIN
+    DOUBLE DROP DUMP DURATION DYNAMIC EACH ELEMENT ELSE ELSEIF EMPTY ENABLE END EQUAL EQUALS ERROR ESCAPE
+    ESCAPED EVAL EVALUATE EXCEEDED EXCEPT EXCEPTION EXCEPTIONS EXCLUSIVE EXEC EXECUTE EXISTS EXIT EXPLAIN
+    EXPLODE EXPORT EXPRESSION EXTENDED EXTERNAL EXTRACT FAIL FALSE FAMILY FETCH FIELDS FILE FILTER FILTERING
+    FINAL FINISH FIRST FIXED FLATTERN FLOAT FOR FORCE FOREIGN FORMAT FORWARD FOUND FREE FROM FULL FUNCTION
+    FUNCTIONS GENERAL GENERATE GET GLOB GLOBAL GO GOTO GRANT GREATER GROUP GROUPING HANDLER HASH HAVE HAVING
+    HEAP HIDDEN HOLD HOUR IDENTIFIED IDENTITY IF IGNORE IMMEDIATE IMPORT IN INCLUDING INCLUSIVE INCREMENT
+    INCREMENTAL INDEX INDEXED INDEXES INDICATOR INFINITE INITIALLY INLINE INNER INNTER INOUT INPUT
+    INSENSITIVE INSERT INSTEAD INT INTEGER INTERSECT INTERVAL INTO INVALIDATE IS ISOLATION ITEM ITEMS ITERATE
+    JOIN KEY KEYS LAG LANGUAGE LARGE LAST LATERAL LEAD LEADING LEAVE LEFT LENGTH LESS LEVEL LIKE LIMIT
+    LIMITED LINES LIST LOAD LOCAL LOCALTIME LOCALTIMESTAMP LOCATION LOCATOR LOCK LOCKS LOG LOGED LONG LOOP
+    LOWER MAP MATCH MATERIALIZED MAX MAXLEN MEMBER MERGE METHOD METRICS MIN MINUS MINUTE MISSING MOD MODE
+    MODIFIES MODIFY MODULE MONTH MULTI MULTISET NAME NAMES NATIONAL NATURAL NCHAR NCLOB NEW NEXT NO NONE NOT
+    NULL NULLIF NUMBER NUMERIC OBJECT OF OFFLINE OFFSET OLD ON ONLINE ONLY OPAQUE OPEN OPERATOR OPTION OR
+    ORDER ORDINALITY OTHER OTHERS OUT OUTER OUTPUT OVER OVERLAPS OVERRIDE OWNER PAD PARALLEL PARAMETER
+    PARAMETERS PARTIAL PARTITION PARTITIONED PARTITIONS PATH PERCENT PERCENTILE PERMISSION PERMISSIONS PIPE
+    PIPELINED PLAN POOL POSITION PRECISION PREPARE PRESERVE PRIMARY PRIOR PRIVATE PRIVILEGES PROCEDURE
+    PROCESSED PROJECT PROJECTION PROPERTY PROVISIONING PUBLIC PUT QUERY QUIT QUORUM RAISE RANDOM RANGE RANK
+    RAW READ READS REAL REBUILD RECORD RECURSIVE REDUCE REF REFERENCE REFERENCES REFERENCING REGEXP REGION
+    REINDEX RELATIVE RELEASE REMAINDER RENAME REPEAT REPLACE REQUEST RESET RESIGNAL RESOURCE RESPONSE RESTORE
+    RESTRICT RESULT RETURN RETURNING RETURNS REVERSE REVOKE RIGHT ROLE ROLES ROLLBACK ROLLUP ROUTINE ROW ROWS
+    RULE RULES SAMPLE SATISFIES SAVE SAVEPOINT SCAN SCHEMA SCOPE SCROLL SEARCH SECOND SECTION SEGMENT
+    SEGMENTS SELECT SELF SEMI SENSITIVE SEPARATE SEQUENCE SERIALIZABLE SESSION SET SETS SHARD SHARE SHARED
+    SHORT SHOW SIGNAL SIMILAR SIZE SKEWED SMALLINT SNAPSHOT SOME SOURCE SPACE SPACES SPARSE SPECIFIC
+    SPECIFICTYPE SPLIT SQL SQLCODE SQLERROR SQLEXCEPTION SQLSTATE SQLWARNING START STATE STATIC STATUS
+    STORAGE STORE STORED STREAM STRING STRUCT STYLE SUB SUBMULTISET SUBPARTITION SUBSTRING SUBTYPE SUM SUPER
+    SYMMETRIC SYNONYM SYSTEM TABLE TABLESAMPLE TEMP TEMPORARY TERMINATED TEXT THAN THEN THROUGHPUT TIME
+    TIMESTAMP TIMEZONE TINYINT TO TOKEN TOTAL TOUCH TRAILING TRANSACTION TRANSFORM TRANSLATE TRANSLATION
+    TREAT TRIGGER TRIM TRUE TRUNCATE TTL TUPLE TYPE UNDER UNDO UNION UNIQUE UNIT UNKNOWN UNLOGGED UNNEST
+    UNPROCESSED UNSIGNED UNTIL UPDATE UPPER URL USAGE USE USER USERS USING UUID VACUUM VALUE VALUED VALUES
+    VARCHAR VARIABLE VARIANCE VARINT VARYING VIEW VIEWS VIRTUAL VOID WAIT WHEN WHENEVER WHERE WHILE WINDOW
+    WITH WITHIN WITHOUT WORK WRAPPED WRITE YEAR ZONE
+""".split())
+SYNTAX_WORDS = {"AND", "OR", "NOT", "BETWEEN", "SET", "REMOVE", "ADD", "DELETE", "IN"}
+FUNCTIONS = {"attribute_not_exists", "attribute_exists", "if_not_exists"}
+
+
+def check_reserved(*expressions):
+    """Raise ValidationException like DynamoDB when an expression uses a reserved word unescaped."""
+    for text in filter(None, expressions):
+        for token in re.findall(r"[#:]?[A-Za-z_][A-Za-z0-9_]*", text):
+            if token[0] in "#:" or token in SYNTAX_WORDS or token in FUNCTIONS:
+                continue
+            if token.upper() in RESERVED_WORDS:
+                raise AssertionError(f"reserved keyword used unescaped in a DynamoDB expression: {token!r} in {text!r}")
+
+
+def check_types(*values):
+    """boto3 refuses Python floats ("Float types are not supported. Use Decimal types instead.")."""
+    for value in values:
+        if isinstance(value, float):
+            raise TypeError("Float types are not supported. Use Decimal types instead.")
+        if isinstance(value, dict):
+            check_types(*value.values())
+        elif isinstance(value, (list, tuple, set)):
+            check_types(*value)
+
+
 class _Eval:
     def __init__(self, item, names, values):
         self.item, self.names, self.values = item, names or {}, values or {}
@@ -206,6 +276,8 @@ class FakeTable:
             return {"Item": copy.deepcopy(item)} if item is not None else {}
 
     def put_item(self, Item, ConditionExpression=None, ExpressionAttributeNames=None, ExpressionAttributeValues=None):
+        check_reserved(ConditionExpression)
+        check_types(Item, ExpressionAttributeValues)
         with self.lock:
             self._maybe_fail("put_item")
             existing = self.items.get(self._key(Item))
@@ -216,6 +288,8 @@ class FakeTable:
 
     def update_item(self, Key, UpdateExpression, ConditionExpression=None, ExpressionAttributeNames=None,
                     ExpressionAttributeValues=None, ReturnValues=None):
+        check_reserved(UpdateExpression, ConditionExpression)
+        check_types(ExpressionAttributeValues)
         with self.lock:
             self._maybe_fail("update_item")
             self.calls["update_item"] += 1
@@ -234,6 +308,7 @@ class FakeTable:
 
     def delete_item(self, Key, ConditionExpression=None, ExpressionAttributeNames=None,
                     ExpressionAttributeValues=None):
+        check_reserved(ConditionExpression)
         with self.lock:
             self._maybe_fail("delete_item")
             key = self._key(Key)
@@ -245,6 +320,7 @@ class FakeTable:
     def query(self, KeyConditionExpression, IndexName=None, ExpressionAttributeValues=None,
               ExpressionAttributeNames=None, FilterExpression=None, ScanIndexForward=True, ConsistentRead=False,
               ExclusiveStartKey=None, **kw):
+        check_reserved(KeyConditionExpression, FilterExpression)
         if IndexName:
             assert not ConsistentRead, "global secondary indexes do not support consistent reads"
             hash_attr, range_attr = self.indexes[IndexName]
@@ -264,6 +340,7 @@ class FakeTable:
 
     def scan(self, FilterExpression=None, ExpressionAttributeNames=None, ExpressionAttributeValues=None,
              ExclusiveStartKey=None, **kw):
+        check_reserved(FilterExpression)
         with self.lock:
             self._maybe_fail("scan")
             rows = [copy.deepcopy(i) for i in self.items.values()]

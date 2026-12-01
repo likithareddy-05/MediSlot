@@ -644,9 +644,10 @@ def claim_seat(slot_id):
 
     False means the slot is full, closed or gone (the caller re-reads and decides).
     """
+    # "capacity" and "status" are DynamoDB reserved words, so they are used through #names.
     return _update_slot(slot_id, "SET booked_count = booked_count + :one",
-                        "#st = :available AND booked_count < capacity",
-                        {":one": 1, ":available": SLOT_AVAILABLE}, {"#st": "status"}, "seat_claim")
+                        "#st = :available AND booked_count < #cap",
+                        {":one": 1, ":available": SLOT_AVAILABLE}, {"#st": "status", "#cap": "capacity"}, "seat_claim")
 
 
 def release_seat(slot_id):

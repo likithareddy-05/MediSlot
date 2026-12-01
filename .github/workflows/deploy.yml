@@ -80,15 +80,7 @@ jobs:
             src/lambdas/patient/waitlist_domain.py \
             src/lambdas/workflows/reschedule_saga.py \
             src/lambdas/workflows/notifications.py \
-            src/lambdas/shared/waitlist_store.py \
-            src/lambdas/shared/reschedule_rules.py \
-            src/lambdas/shared/events.py \
-            src/lambdas/shared/refunds.py \
-            src/lambdas/shared/slot_store.py \
-            src/lambdas/shared/appointment_store.py \
-            src/lambdas/shared/slot_generation.py \
-            src/lambdas/shared/slot_time.py \
-            src/lambdas/shared/common.py \
+            src/lambdas/shared/medislot_shared.py \
             src/lambdas/requirements.txt \
             database/schema.sql \
             dashboard/app.py \
@@ -98,7 +90,6 @@ jobs:
             dashboard/requirements.txt \
             tests/test_dst_materializer.py \
             tests/test_slot_idempotency.py \
-            tests/test_refund_tiers.py \
             tests/test_booking_engine.py \
             tests/test_reschedule_saga.py \
             tests/test_waitlist.py \
@@ -319,17 +310,18 @@ jobs:
               --region "$AWS_REGION"
           }
 
-          # Code is organised per role: auth/ (shared login), doctor/, patient/, shared/ (helpers).
+          # Code is organised per role: auth/ (shared login), doctor/, patient/, workflows/, and ONE
+          # shared helper module (shared/medislot_shared.py) packaged next to every domain handler.
           package_lambda auth auth/auth_handler.py auth/register.py auth/refresh.py auth/logout.py
           package_lambda authorizer auth/authorizer.py
           package_lambda profile auth/profile.py
-          package_lambda doctor-domain doctor/doctor_domain.py shared/slot_time.py shared/events.py shared/refunds.py shared/slot_store.py shared/appointment_store.py shared/slot_generation.py shared/waitlist_store.py
-          package_lambda slot-materializer doctor/slot_materializer.py shared/slot_time.py shared/slot_store.py shared/slot_generation.py
-          package_lambda patient-domain patient/patient_domain.py shared/common.py shared/events.py shared/slot_time.py shared/slot_store.py shared/appointment_store.py
+          package_lambda doctor-domain doctor/doctor_domain.py shared/medislot_shared.py
+          package_lambda slot-materializer doctor/slot_materializer.py shared/medislot_shared.py
+          package_lambda patient-domain patient/patient_domain.py shared/medislot_shared.py
           # booking-domain.zip also runs the waitlist workers (waitlist_domain.seat_freed_handler / expiry_sweeper_handler)
-          package_lambda booking-domain patient/booking_domain.py patient/waitlist_domain.py shared/common.py shared/events.py shared/refunds.py shared/slot_store.py shared/appointment_store.py shared/waitlist_store.py shared/reschedule_rules.py
+          package_lambda booking-domain patient/booking_domain.py patient/waitlist_domain.py shared/medislot_shared.py
           # Milestone 6: reschedule saga task Lambda, notification consumer and reminder dispatcher
-          package_lambda workflows workflows/reschedule_saga.py workflows/notifications.py shared/common.py shared/events.py shared/slot_store.py shared/appointment_store.py shared/reschedule_rules.py
+          package_lambda workflows workflows/reschedule_saga.py workflows/notifications.py shared/medislot_shared.py
 
           aws s3 cp infrastructure/statemachines/reschedule-saga.asl.json \
             "s3://${ARTIFACT_BUCKET}/artifacts/${GITHUB_SHA}/statemachines/reschedule-saga.asl.json" \

@@ -74,8 +74,14 @@ Resources:
           DB_USERNAME_PARAMETER: !Sub /medislot/${EnvironmentName}/database/username
           DB_SECRET_ARN:
             Fn::ImportValue: !Sub medislot-${EnvironmentName}-DatabaseSecretArn
-          APPOINTMENTS_TABLE_NAME:
-            Fn::ImportValue: !Sub medislot-${EnvironmentName}-AppointmentsTableName
+          SLOT_STATE_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-SlotStateTableName
+          WAITLISTS_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-WaitlistsTableName
+          OFFERS_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-OffersTableName
+          IDEMPOTENCY_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-IdempotencyTableName
           EVENT_BUS_NAME:
             Fn::ImportValue: !Sub medislot-${EnvironmentName}-EventBusName
           ENVIRONMENT_NAME: !Ref EnvironmentName
@@ -249,12 +255,24 @@ Resources:
         Mode: Active
       LoggingConfig:
         LogGroup: !Ref NotificationFunctionLogGroup
+      VpcConfig:
+        SecurityGroupIds:
+          - Fn::ImportValue: !Sub medislot-${EnvironmentName}-LambdaSecurityGroupId
+        SubnetIds:
+          - Fn::ImportValue: !Sub medislot-${EnvironmentName}-PrivateSubnetAId
+          - Fn::ImportValue: !Sub medislot-${EnvironmentName}-PrivateSubnetBId
       Environment:
         Variables:
-          DISPATCH_LOG_TABLE_NAME:
-            Fn::ImportValue: !Sub medislot-${EnvironmentName}-NotificationDispatchLogTableName
-          APPOINTMENTS_TABLE_NAME:
-            Fn::ImportValue: !Sub medislot-${EnvironmentName}-AppointmentsTableName
+          NOTIFICATION_LOG_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-NotificationLogTableName
+          SLOT_STATE_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-SlotStateTableName
+          DB_HOST_PARAMETER: !Sub /medislot/${EnvironmentName}/database/host
+          DB_PORT_PARAMETER: !Sub /medislot/${EnvironmentName}/database/port
+          DB_NAME_PARAMETER: !Sub /medislot/${EnvironmentName}/database/name
+          DB_USERNAME_PARAMETER: !Sub /medislot/${EnvironmentName}/database/username
+          DB_SECRET_ARN:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-DatabaseSecretArn
           NOTIFICATION_TOPIC_ARN: !Ref NotificationTopic
           DISPLAY_TIMEZONE: Asia/Kolkata
           ENVIRONMENT_NAME: !Ref EnvironmentName
@@ -303,12 +321,24 @@ Resources:
         Mode: Active
       LoggingConfig:
         LogGroup: !Ref ReminderDispatcherFunctionLogGroup
+      VpcConfig:
+        SecurityGroupIds:
+          - Fn::ImportValue: !Sub medislot-${EnvironmentName}-LambdaSecurityGroupId
+        SubnetIds:
+          - Fn::ImportValue: !Sub medislot-${EnvironmentName}-PrivateSubnetAId
+          - Fn::ImportValue: !Sub medislot-${EnvironmentName}-PrivateSubnetBId
       Environment:
         Variables:
-          DISPATCH_LOG_TABLE_NAME:
-            Fn::ImportValue: !Sub medislot-${EnvironmentName}-NotificationDispatchLogTableName
-          APPOINTMENTS_TABLE_NAME:
-            Fn::ImportValue: !Sub medislot-${EnvironmentName}-AppointmentsTableName
+          NOTIFICATION_LOG_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-NotificationLogTableName
+          SLOT_STATE_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-SlotStateTableName
+          DB_HOST_PARAMETER: !Sub /medislot/${EnvironmentName}/database/host
+          DB_PORT_PARAMETER: !Sub /medislot/${EnvironmentName}/database/port
+          DB_NAME_PARAMETER: !Sub /medislot/${EnvironmentName}/database/name
+          DB_USERNAME_PARAMETER: !Sub /medislot/${EnvironmentName}/database/username
+          DB_SECRET_ARN:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-DatabaseSecretArn
           NOTIFICATION_TOPIC_ARN: !Ref NotificationTopic
           DISPLAY_TIMEZONE: Asia/Kolkata
           ENVIRONMENT_NAME: !Ref EnvironmentName
@@ -429,8 +459,14 @@ Resources:
           DB_USERNAME_PARAMETER: !Sub /medislot/${EnvironmentName}/database/username
           DB_SECRET_ARN:
             Fn::ImportValue: !Sub medislot-${EnvironmentName}-DatabaseSecretArn
-          APPOINTMENTS_TABLE_NAME:
-            Fn::ImportValue: !Sub medislot-${EnvironmentName}-AppointmentsTableName
+          SLOT_STATE_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-SlotStateTableName
+          WAITLISTS_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-WaitlistsTableName
+          OFFERS_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-OffersTableName
+          IDEMPOTENCY_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-IdempotencyTableName
           EVENT_BUS_NAME:
             Fn::ImportValue: !Sub medislot-${EnvironmentName}-EventBusName
           ENVIRONMENT_NAME: !Ref EnvironmentName
@@ -499,8 +535,14 @@ Resources:
           DB_USERNAME_PARAMETER: !Sub /medislot/${EnvironmentName}/database/username
           DB_SECRET_ARN:
             Fn::ImportValue: !Sub medislot-${EnvironmentName}-DatabaseSecretArn
-          APPOINTMENTS_TABLE_NAME:
-            Fn::ImportValue: !Sub medislot-${EnvironmentName}-AppointmentsTableName
+          SLOT_STATE_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-SlotStateTableName
+          WAITLISTS_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-WaitlistsTableName
+          OFFERS_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-OffersTableName
+          IDEMPOTENCY_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-IdempotencyTableName
           EVENT_BUS_NAME:
             Fn::ImportValue: !Sub medislot-${EnvironmentName}-EventBusName
           ENVIRONMENT_NAME: !Ref EnvironmentName
@@ -560,8 +602,14 @@ Resources:
           DB_USERNAME_PARAMETER: !Sub /medislot/${EnvironmentName}/database/username
           DB_SECRET_ARN:
             Fn::ImportValue: !Sub medislot-${EnvironmentName}-DatabaseSecretArn
-          APPOINTMENTS_TABLE_NAME:
-            Fn::ImportValue: !Sub medislot-${EnvironmentName}-AppointmentsTableName
+          SLOT_STATE_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-SlotStateTableName
+          WAITLISTS_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-WaitlistsTableName
+          OFFERS_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-OffersTableName
+          IDEMPOTENCY_TABLE_NAME:
+            Fn::ImportValue: !Sub medislot-${EnvironmentName}-IdempotencyTableName
           EVENT_BUS_NAME:
             Fn::ImportValue: !Sub medislot-${EnvironmentName}-EventBusName
           ENVIRONMENT_NAME: !Ref EnvironmentName

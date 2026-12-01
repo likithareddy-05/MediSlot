@@ -5,8 +5,8 @@ an availability pattern. UTC instants are persisted to DynamoDB. During a
 fall-back overlap the first occurrence (fold=0) is selected; nonexistent
 spring-forward wall times are skipped.
 
-Milestone 5 layout: slots are in RDS (shared/slot_store.py, shared/slot_generation.py) and
-appointments are in DynamoDB (shared/appointment_store.py).
+Layout: slots are DynamoDB items (table slot-state) and appointments are rows of the RDS
+appointments table. Both are reached through shared/medislot_shared.py.
 """
 import json
 import logging
@@ -21,12 +21,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import boto3
 import pymysql
 from botocore.config import Config
-import appointment_store as store
-import slot_store
-import waitlist_store
-from slot_generation import materialize_doctor_slots
-from refunds import delete_ledger_row, full_refund, no_show_refund, record_refund, refund_fields
-from events import emit_metric, publish_event
+import medislot_shared as shared
+from medislot_shared import emit_metric, materialize_doctor_slots, publish_event
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -41,7 +37,6 @@ def _log_event(event_name, level=logging.INFO, **fields):
     logger.log(level, json.dumps({"event": event_name, **fields}, default=str))
 ssm = boto3.client("ssm")
 secrets = boto3.client("secretsmanager")
-ddb = boto3.resource("dynamodb")
 s3 = boto3.client("s3", config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}))
 
 DB_HOST_PARAMETER = os.environ["DB_HOST_PARAMETER"]
@@ -49,7 +44,6 @@ DB_PORT_PARAMETER = os.environ["DB_PORT_PARAMETER"]
 DB_NAME_PARAMETER = os.environ["DB_NAME_PARAMETER"]
 DB_USERNAME_PARAMETER = os.environ["DB_USERNAME_PARAMETER"]
 DB_SECRET_ARN = os.environ["DB_SECRET_ARN"]
-APPOINTMENTS_TABLE_NAME = os.environ["APPOINTMENTS_TABLE_NAME"]
 ASSETS_BUCKET = os.environ["ASSETS_BUCKET"]
 _db_config = None
 
@@ -274,52 +268,29 @@ def _lookup_id(cursor, table, id_column, value, label, current=None):
     return number
 
 
-APPOINTMENT_STATUSES = set(store.STATUS_FILTERS)
-FAR_FUTURE_ISO = "9999-12-31T23:59:59Z"
-
-
-def _appointments_table():
-    return ddb.Table(APPOINTMENTS_TABLE_NAME)
+APPOINTMENT_STATUSES = set(shared.STATUS_FILTERS)
 
 
 def _sleep(seconds):
     time_module.sleep(seconds)
 
 
-def _patient_names(cursor, patient_ids):
-    """Patient names and phones from RDS (the appointment itself only stores ids)."""
-    ids = sorted({int(i) for i in patient_ids})
-    if not ids:
-        return {}
-    marks = ",".join(["%s"] * len(ids))
-    cursor.execute(f"SELECT user_id, first_name, last_name, phone FROM patients WHERE user_id IN ({marks})", ids)
-    return {int(r["user_id"]): r for r in cursor.fetchall()}
-
-
-def _money_text(value):
-    """A DynamoDB money string as a number for the dashboard (None stays None)."""
-    return None if value is None else float(value)
-
-
-def _doctor_appointment_rows(cursor, items):
-    """DynamoDB appointment items as the rows the doctor dashboard shows (patient name from RDS)."""
-    names = _patient_names(cursor, [i["patient_id"] for i in items])
-    rows = []
-    for item in items:
-        patient = names.get(int(item["patient_id"]), {})
-        rows.append({
-            "appointment_id": item["appointment_id"], "slot_id": item["slot_id"], "status": item["status"],
-            "outcome": item.get("outcome"), "scheduled_start_utc": item["start_time_utc"],
-            "scheduled_end_utc": item["end_time_utc"], "patient_id": int(item["patient_id"]),
+def _doctor_appointment_rows(cursor, rows):
+    """RDS appointment rows as the rows the doctor dashboard shows (patient name, fee of the slot)."""
+    names = shared.patient_names(cursor, [r["patient_id"] for r in rows])
+    slots = shared.get_slots_by_id(r["slot_id"] for r in rows)
+    out = []
+    for row in rows:
+        view = shared.appointment_view(row, slots.get(row["slot_id"]))
+        patient = names.get(int(row["patient_id"]), {})
+        out.append({
+            "appointment_id": view["appointment_id"], "slot_id": view["slot_id"], "status": view["status"],
+            "outcome": view["outcome"], "scheduled_start_utc": view["start_time_utc"],
+            "scheduled_end_utc": view["end_time_utc"], "patient_id": view["patient_id"],
             "first_name": patient.get("first_name"), "last_name": patient.get("last_name"),
-            "phone": patient.get("phone"), "consultation_name": item.get("consultation_name"),
-            "fee": _money_text(item.get("fee_amount")), "cancelled_at": item.get("cancelled_at"),
-            "cancellation_reason": item.get("cancellation_reason"),
-            "refund": None if item.get("refund_tier") is None else {
-                "tier": item["refund_tier"], "percent": float(item["refund_percent"]),
-                "amount": _money_text(item.get("refund_amount")),
-                "deduction": _money_text(item.get("deduction_amount"))}})
-    return rows
+            "phone": patient.get("phone"), "consultation_name": view["consultation_name"],
+            "fee": view["fee"], "cancelled_at": view["cancelled_at"], "refund": view["refund"]})
+    return out
 
 
 def _as_utc_naive(value, end_of_day):
@@ -341,204 +312,117 @@ def _as_utc_naive(value, end_of_day):
     return parsed
 
 
-def _cancel_confirmed_by_doctor(table, cursor, conn, doctor_id, item):
-    """Move one CONFIRMED appointment to CANCELLED_BY_DOCTOR with a 100% refund. True when it changed."""
-    refund = full_refund(item["fee_amount"])
-    now_text = store.now_iso()
-    updated = store.transition(table, item["appointment_id"], store.CONFIRMED, store.CANCELLED_BY_DOCTOR, {
-        "cancelled_at": now_text, "seat_released_at": now_text,
-        "cancellation_reason": "Slot cancelled by the doctor", **refund_fields(refund)})
-    if updated is None:
-        return False
-    try:
-        store.release_hold(table, item["slot_id"], int(item["patient_id"]))
-    except Exception as exc:
-        # A leftover hold is cleaned up by the next booking attempt; the cancellation stands.
-        _log_event("hold_release_failed", logging.ERROR, slot_id=item["slot_id"], error_type=type(exc).__name__)
-    publish_event("AppointmentCancelled", {
-        "appointment_id": item["appointment_id"], "patient_id": int(item["patient_id"]),
-        "doctor_id": int(doctor_id), "slot_id": item["slot_id"],
-        "consultation_type_id": int(item["consultation_type_id"]),
-        "start_time_utc": item["start_time_utc"], "end_time_utc": item["end_time_utc"],
-        "cancelled_by": "DOCTOR",
-        "refund": {"tier": refund.tier, "percent": 100, "amount": float(refund.refund_amount)}})
-    return True
+def _publish_doctor_cancel(row, slot, result):
+    publish_event("AppointmentCancelled", {**shared.event_detail(row, slot), "cancelled_by": "DOCTOR",
+                                           "refund": shared.refund_summary(result)})
+    emit_metric("CancellationsByTier", 1, Tier=result.tier)
 
 
-CANCEL_SETTLE_ATTEMPTS = 5
-CANCEL_SETTLE_PAUSE_SECONDS = 0.4
+def _refund_in_full(cursor, row):
+    """A doctor cancellation: replace a no-show's 0% row, then record a 100% refund (idempotent)."""
+    result = shared.full_refund(shared.appointment_fee(cursor, row))
+    shared.delete_ledger_row(cursor, row["appointment_id"], shared.NO_SHOW_TRIGGER)
+    shared.record_refund(cursor, row, shared.DOCTOR_CANCELLATION, result)
+    return result
 
 
 def _cancel_slot(conn, cursor, doctor_id, slot_id):
-    """Cancel one slot: close it in RDS, then cancel and fully refund every confirmed appointment.
+    """Cancel one slot: close it in DynamoDB, then cancel and fully refund every booking in it (RDS).
 
-    Order matters. The slot is closed first (status CANCELLED, version + 1), so no new patient
-    can claim a seat and any booking that read the old row loses its conditional update.
-    Each CONFIRMED appointment (DynamoDB) then becomes CANCELLED_BY_DOCTOR with a 100% refund
-    and a ledger row (RDS, one row per appointment, so nobody is refunded twice).
-
-    DynamoDB index reads are eventually consistent, so a booking that was saved a moment ago
-    may not show up in the first listing. The slot's booked_count is the exact number of
-    appointments to expect: the listing is repeated a few times until all of them are
-    accounted for. If some are still missing the answer says how many are pending and the
-    doctor can press Cancel again. Every step is idempotent. No SlotSeatFreed event is sent:
-    the slot is closed, so there is no seat for a waitlist to be promoted into.
+    Order matters. The slot is closed first (status CANCELLED), so no new patient can claim a
+    seat. Every CONFIRMED appointment then becomes CANCELLED_BY_DOCTOR with a 100% refund row in
+    refund_ledger, in the same transaction. A booking that claimed a
+    seat just before the close re-checks the slot after saving and cancels itself (see
+    booking_domain), so nobody is left on a closed slot. No SlotSeatFreed event is sent: the
+    slot is closed, so there is no seat for a waitlist to be promoted into.
     """
-    slot = slot_store.get_slot(cursor, slot_id)
-    conn.commit()
+    slot = shared.get_slot(slot_id)
     if not slot or int(slot["doctor_id"]) != int(doctor_id):
         _log_event("slot_cancel_not_found", logging.WARNING, doctor_id=doctor_id, slot_id=slot_id)
         return response(404,{"message":"Slot not found"})
     if datetime.fromisoformat(slot["end_time_utc"].replace("Z", "+00:00")) <= datetime.now(timezone.utc):
         raise ValueError("This slot has already ended and can no longer be cancelled.")
 
-    newly_cancelled, expected, pending = _cancel_slot_appointments(conn, cursor, doctor_id, slot_id)
-    _log_event("slot_cancelled", logging.WARNING if pending else logging.INFO, doctor_id=doctor_id,
-               slot_id=slot_id, affected_appointments=newly_cancelled, expected_appointments=expected,
-               pending_appointments=pending)
-    return response(200,{"message":"Slot cancelled" if not pending else
-        "Slot cancelled. Some bookings are still being refunded; press Cancel again in a moment.",
-        "slot_id":slot_id, "affected_appointments":newly_cancelled, "refunded_in_full":newly_cancelled,
-        "pending_appointments":pending})
+    cancelled = _cancel_slot_appointments(conn, cursor, doctor_id, slot_id)
+    _log_event("slot_cancelled", doctor_id=doctor_id, slot_id=slot_id, affected_appointments=cancelled)
+    return response(200,{"message":"Slot cancelled", "slot_id":slot_id, "affected_appointments":cancelled,
+                         "refunded_in_full":cancelled})
 
 
 def _cancel_slot_appointments(conn, cursor, doctor_id, slot_id):
-    """Close a slot and refund everyone in it. Returns (newly_cancelled, expected, pending).
+    """Close a slot, end its waitlist and cancel (and fully refund) everyone in it. Returns how many.
 
-    Shared by "Cancel slot" and by adding a blackout date. See _cancel_slot for the ordering rules.
+    Shared by "Cancel slot" and by adding a blackout date. Repeating it is harmless.
     """
-    slot_store.close_slot(cursor, slot_id)
-    # Milestone 6: nobody can be promoted into a closed slot. End its waitlist and live offers.
-    waitlist_store.close_waitlist(cursor, slot_id, datetime.now(timezone.utc).replace(tzinfo=None))
+    shared.close_slot(slot_id)
+    # Nobody can be promoted into a closed slot: end its waitlist and live offers.
+    shared.close_waitlist(slot_id, datetime.now(timezone.utc))
+    slot = shared.get_slot(slot_id)
+    rows = shared.appointments_for_slot(cursor, slot_id, (shared.CONFIRMED,))
+    cancelled = []
+    for row in rows:
+        if shared.set_appointment_status(cursor, row["appointment_id"], shared.CONFIRMED, shared.CANCELLED_BY_DOCTOR):
+            cancelled.append((row, _refund_in_full(cursor, row)))
     conn.commit()
-    expected = slot_store.get_slot(cursor, slot_id)["booked_count"]
-    conn.commit()
-
-    table = _appointments_table()
-    newly_cancelled = 0
-    accounted = 0
-    for attempt in range(CANCEL_SETTLE_ATTEMPTS):
-        items = store.list_for_slot(table, slot_id)
-        for item in items:
-            if item["status"] == store.CONFIRMED and _cancel_confirmed_by_doctor(table, cursor, conn, doctor_id, item):
-                newly_cancelled += 1
-                item = {**item, "status": store.CANCELLED_BY_DOCTOR}
-                emit_metric("CancellationsByTier", 1, Tier="DOCTOR_CANCELLED")
-            if item["status"] == store.CANCELLED_BY_DOCTOR:
-                # Make sure the ledger row exists (also repairs a cancel that stopped half way).
-                fresh = store.get_appointment(table, item["appointment_id"])
-                record_refund(cursor, fresh, "DOCTOR_CANCELLATION", full_refund(fresh["fee_amount"]))
-        conn.commit()
-        accounted = sum(1 for i in items if i["status"] in (store.CANCELLED_BY_DOCTOR, store.COMPLETED,
-                                                           store.NO_SHOW)
-                        or (i["status"] == store.CANCELLED_BY_PATIENT and not i.get("seat_released_at")))
-        if accounted >= expected:
-            break
-        _sleep(CANCEL_SETTLE_PAUSE_SECONDS)
-    return newly_cancelled, expected, max(expected - accounted, 0)
+    for row, result in cancelled:
+        _publish_doctor_cancel({**row, "status": shared.CANCELLED_BY_DOCTOR}, slot, result)
+    return len(cancelled)
 
 
-NO_SHOW_TRIGGER = "NO_SHOW"
-# Attributes a correction removes again when an appointment goes back to CONFIRMED / COMPLETED.
-_OUTCOME_FIELDS = ("outcome", "refund_tier", "refund_percent", "refund_amount", "deduction_amount",
-                   "hours_before_start")
-
-
-def _cancel_one_appointment(conn, cursor, doctor_id, item):
+def _cancel_one_appointment(conn, cursor, doctor_id, row):
     """The doctor cancels ONE appointment (the slot stays open for other patients).
 
-    CONFIRMED, COMPLETED or NO_SHOW -> CANCELLED_BY_DOCTOR with a 100% refund, then: hold released,
-    ledger row written (RDS; a no-show's 0% row is replaced), seat given back (RDS), events sent.
-    Every step after the status change can be repeated, so pressing the button again finishes a cancel
-    that stopped half way. Returns the updated appointment item.
+    CONFIRMED, COMPLETED or NO_SHOW -> CANCELLED_BY_DOCTOR (outcome cleared) with a 100% refund row
+    (a no-show's 0% row is replaced) and the seat is given back, in one unit: the status change and
+    the ledger row are committed only after the seat release succeeded.
     """
-    table = _appointments_table()
-    appointment_id = item["appointment_id"]
-    if item["status"] in (store.CONFIRMED, store.COMPLETED, store.NO_SHOW):
-        if item["status"] == store.CONFIRMED and item["end_time_utc"] <= store.now_iso():
-            raise ValueError("This appointment has already ended. Mark it Completed or No-show instead.")
-        refund = full_refund(item["fee_amount"])
-        updated = store.transition(table, appointment_id, item["status"], store.CANCELLED_BY_DOCTOR, {
-            "cancelled_at": store.now_iso(), "cancellation_reason": "Cancelled by the doctor",
-            **refund_fields(refund)}, remove=("outcome",))
-        if updated is None:
-            raise ValueError("This appointment changed while you were working. Refresh and try again.")
-        item = updated
-        publish = True
-    elif item["status"] == store.CANCELLED_BY_DOCTOR:
-        publish = False
-    else:
-        raise ValueError(f"This appointment is {item['status']} and cannot be cancelled.")
-
-    try:
-        store.release_hold(table, item["slot_id"], int(item["patient_id"]))
-    except Exception as exc:
-        _log_event("hold_release_failed", logging.ERROR, slot_id=item["slot_id"], error_type=type(exc).__name__)
-    delete_ledger_row(cursor, appointment_id, NO_SHOW_TRIGGER)  # a no-show's 0% row must not block the refund
-    record_refund(cursor, item, "DOCTOR_CANCELLATION", full_refund(item["fee_amount"]))
+    appointment_id = row["appointment_id"]
+    if row["status"] == shared.CANCELLED_BY_DOCTOR:
+        return row
+    if row["status"] not in (shared.CONFIRMED, shared.COMPLETED, shared.NO_SHOW):
+        raise ValueError(f"This appointment is {row['status']} and cannot be cancelled.")
+    if row["status"] == shared.CONFIRMED and shared.iso_utc(row["scheduled_end_utc"]) <= shared.now_iso():
+        raise ValueError("This appointment has already ended. Mark it Completed or No-show instead.")
+    if not shared.set_appointment_status(cursor, appointment_id, row["status"], shared.CANCELLED_BY_DOCTOR, outcome=None):
+        raise ValueError("This appointment changed while you were working. Refresh and try again.")
+    result = _refund_in_full(cursor, row)
+    slot_after = shared.release_seat(row["slot_id"])
+    updated = shared.get_appointment(cursor, appointment_id)
     conn.commit()
-
-    slot_after = None
-    if not item.get("seat_released_at"):
-        if slot_store.release_seat(cursor, item["slot_id"]):
-            slot_after = slot_store.get_slot(cursor, item["slot_id"])
-            store.set_fields(table, appointment_id, {"seat_released_at": store.now_iso()})
-        conn.commit()
-    if publish:
-        emit_metric("CancellationsByTier", 1, Tier="DOCTOR_CANCELLED")
-        publish_event("AppointmentCancelled", {
-            "appointment_id": appointment_id, "patient_id": int(item["patient_id"]),
-            "doctor_id": int(doctor_id), "slot_id": item["slot_id"],
-            "consultation_type_id": int(item["consultation_type_id"]),
-            "start_time_utc": item["start_time_utc"], "end_time_utc": item["end_time_utc"],
-            "cancelled_by": "DOCTOR",
-            "refund": {"tier": "DOCTOR_CANCELLED", "percent": 100, "amount": float(item["fee_amount"])}})
-    if slot_after is not None and slot_after["status"] == "AVAILABLE":
-        publish_event("SlotSeatFreed", {
-            "slot_id": item["slot_id"], "doctor_id": int(doctor_id), "appointment_id": appointment_id,
-            "consultation_type_id": int(item["consultation_type_id"]), "start_time_utc": item["start_time_utc"],
-            "capacity": slot_after["capacity"], "booked_count": slot_after["booked_count"],
-            "free_seats": slot_after["free_seats"]})
+    _publish_doctor_cancel(updated, slot_after or shared.get_slot(row["slot_id"]), result)
+    shared.publish_seat_freed(slot_after, appointment_id)
     _log_event("appointment_cancelled_by_doctor", doctor_id=doctor_id, appointment_id=appointment_id,
                seat_released=slot_after is not None)
-    return store.get_appointment(table, appointment_id) or item
+    return updated
 
 
-def _set_doctor_status(conn, cursor, doctor_id, item, target):
-    """The doctor writes the status of one appointment (the dropdown). Returns the updated item.
+def _set_doctor_status(conn, cursor, doctor_id, row, target):
+    """The doctor writes the status of one appointment (the dropdown). Returns the updated row.
 
     CONFIRMED, COMPLETED and NO_SHOW can be changed into each other (a wrong click is correctable),
     and into CANCELLED. A no-show carries a 0% ledger row, which is removed again when the status
-    leaves NO_SHOW. A cancelled appointment is final: its refund was recorded and its seat was given back.
+    leaves NO_SHOW. A cancelled appointment is final: its refund was recorded and its seat given back.
     """
-    table = _appointments_table()
-    appointment_id, current = item["appointment_id"], item["status"]
-    if target == store.CANCELLED_BY_DOCTOR:
-        return _cancel_one_appointment(conn, cursor, doctor_id, item)
-    if current in store.CANCELLED_STATUSES:
+    appointment_id, current = row["appointment_id"], row["status"]
+    if target == shared.CANCELLED_BY_DOCTOR:
+        return _cancel_one_appointment(conn, cursor, doctor_id, row)
+    if current in shared.CANCELLED_STATUSES:
         raise ValueError("A cancelled appointment is final: its refund has already been recorded.")
+    if current == shared.RESCHEDULING:
+        raise ValueError("This appointment is being rescheduled by the patient. Try again in a moment.")
     if current == target:
-        if target == store.NO_SHOW:  # repeated call: finish a ledger write that failed before
-            record_refund(cursor, item, NO_SHOW_TRIGGER, no_show_refund(item["fee_amount"]))
-            conn.commit()
-        return item
-    if target == store.NO_SHOW:
-        refund = no_show_refund(item["fee_amount"])
-        fields, remove = {"outcome": target, **refund_fields(refund)}, ()
-    elif target == store.COMPLETED:
-        fields, remove = {"outcome": target}, _OUTCOME_FIELDS[1:]
-    else:  # back to CONFIRMED
-        fields, remove = {}, _OUTCOME_FIELDS
-    updated = store.transition(table, appointment_id, current, target, fields, remove)
-    if updated is None:
+        return row
+    outcome = target if target in (shared.COMPLETED, shared.NO_SHOW) else None
+    if not shared.set_appointment_status(cursor, appointment_id, current, target, outcome=outcome):
         raise ValueError("This appointment changed while you were working. Refresh and try again.")
-    if current == store.NO_SHOW:
-        delete_ledger_row(cursor, appointment_id, NO_SHOW_TRIGGER)
-        conn.commit()
-    if target == store.NO_SHOW:
-        record_refund(cursor, updated, NO_SHOW_TRIGGER, refund)  # a no-show is never refunded: audit row only
-        conn.commit()
-        emit_metric("CancellationsByTier", 1, Tier="NO_SHOW")
+    if current == shared.NO_SHOW:
+        shared.delete_ledger_row(cursor, appointment_id, shared.NO_SHOW_TRIGGER)
+    if target == shared.NO_SHOW:  # a no-show is never refunded: an audit row only
+        shared.record_refund(cursor, row, shared.NO_SHOW_TRIGGER, shared.no_show_refund(shared.appointment_fee(cursor, row)))
+    updated = shared.get_appointment(cursor, appointment_id)
+    conn.commit()
+    if target == shared.NO_SHOW:
+        emit_metric("CancellationsByTier", 1, Tier=shared.NO_SHOW_TIER)
     _log_event("appointment_status_set", doctor_id=doctor_id, appointment_id=appointment_id,
                previous=current, status=target)
     return updated
@@ -556,11 +440,10 @@ def _consultation_type_in_use(cursor, doctor_id, type_id):
     patterns = int((cursor.fetchone() or {}).get("n") or 0)
     if patterns:
         return "You cannot deactivate this consultation type until its slots are deleted."
-    now_text = store.now_iso()
-    upcoming = store.list_for_doctor(_appointments_table(), doctor_id, now_text[:10] + "T00:00:00Z", FAR_FUTURE_ISO)
-    booked = sum(1 for i in upcoming if i.get("status") == store.CONFIRMED
-                 and str(i.get("consultation_type_id")) == str(type_id) and i["end_time_utc"] > now_text)
-    if booked:
+    cursor.execute("""SELECT COUNT(*) AS n FROM appointments WHERE doctor_id=%s AND consultation_type_id=%s
+        AND status IN ('CONFIRMED','RESCHEDULING') AND scheduled_end_utc > %s""",
+                   (doctor_id, type_id, shared.to_utc_naive(datetime.now(timezone.utc))))
+    if int((cursor.fetchone() or {}).get("n") or 0):
         return ("You cannot deactivate this consultation type while it has upcoming booked appointments. "
                 "Cancel those slots from My Schedule first.")
     return None
@@ -620,7 +503,7 @@ MAX_SCHEDULE_RANGE_DAYS = 14
 def _schedule_for_range(cursor, conn, doctor_id, first_day, last_day):
     """Schedule for consecutive days (the week view): one entry per day, same shape as a single day.
 
-    Slots come from slot_store.get_slots, the same function the patient's slot browser uses.
+    Slots come from shared.get_slots, the same function the patient's slot browser uses.
     """
     if last_day < first_day:
         raise ValueError("to must not be earlier than from")
@@ -633,7 +516,7 @@ def _schedule_for_range(cursor, conn, doctor_id, first_day, last_day):
     shown_first = first_day  # past days are looked up too: they show what was completed
     slots_by_day, blackouts, appointments = {}, {}, []
     if shown_first <= last_day:
-        for slot in slot_store.get_slots(cursor, doctor_id, shown_first, last_day, slot_store.VIEWER_DOCTOR):
+        for slot in shared.get_slots(doctor_id, shown_first, last_day, shared.VIEWER_DOCTOR):
             slots_by_day.setdefault(slot["slot_date"], []).append(slot)
         cursor.execute("SELECT blackout_date,reason FROM doctor_blackouts WHERE doctor_id=%s "
                        "AND blackout_date BETWEEN %s AND %s", (doctor_id, shown_first, last_day))
@@ -642,9 +525,8 @@ def _schedule_for_range(cursor, conn, doctor_id, first_day, last_day):
         if booked_ids:
             window_start = (datetime.combine(shown_first, time.min) - timedelta(days=1))
             window_end = (datetime.combine(last_day, time.min) + timedelta(days=2))
-            items = store.list_for_doctor(_appointments_table(), doctor_id,
-                                          slot_store.iso_utc(window_start), slot_store.iso_utc(window_end))
-            appointments = _doctor_appointment_rows(cursor, [i for i in items if i["slot_id"] in booked_ids])
+            rows = shared.appointments_for_doctor(cursor, doctor_id, window_start, window_end)
+            appointments = _doctor_appointment_rows(cursor, [r for r in rows if r["slot_id"] in booked_ids])
     conn.commit()
     days = [_build_day(first_day + timedelta(days=i), doctor_id, tz_name, local_today, patterns,
                        blackouts.get(first_day + timedelta(days=i)),
@@ -1020,27 +902,22 @@ def _handle_api(event, context):
                 conn.commit()
                 # The day is now closed. Slots nobody booked are deleted; slots that hold patients are
                 # cancelled and every patient is refunded in full (same rules as "Cancel slot").
-                deleted = slot_store.delete_empty_slots_on_day(cur, doctor_id, blackout_date)
-                conn.commit()
-                booked = slot_store.booked_slots_on_day(cur, doctor_id, blackout_date)
-                conn.commit()
-                now_text = store.now_iso()
-                slots_cancelled = appointments_cancelled = pending = 0
+                deleted = shared.delete_empty_slots_on_day(doctor_id, blackout_date)
+                booked = shared.booked_slots_on_day(doctor_id, blackout_date)
+                now_text = shared.now_iso()
+                slots_cancelled = appointments_cancelled = 0
                 for slot_id, end_utc in booked:
-                    if slot_store.iso_utc(end_utc) <= now_text:
+                    if end_utc <= now_text:
                         continue  # already over: it stays as history
-                    done, _expected, waiting = _cancel_slot_appointments(conn, cur, doctor_id, slot_id)
+                    appointments_cancelled += _cancel_slot_appointments(conn, cur, doctor_id, slot_id)
                     slots_cancelled += 1
-                    appointments_cancelled += done
-                    pending += waiting
                 _log_event("blackout_created", logging.WARNING if slots_cancelled else logging.INFO,
                            doctor_id=doctor_id, blackout_id=blackout_id,
                            blackout_date=blackout_date.isoformat(), slots_deleted=deleted,
-                           slots_cancelled=slots_cancelled, appointments_cancelled=appointments_cancelled,
-                           pending_appointments=pending)
+                           slots_cancelled=slots_cancelled, appointments_cancelled=appointments_cancelled)
                 return response(201,{"message":"Blackout date created","blackout_id":blackout_id,
                     "slots_deleted":deleted,"slots_cancelled":slots_cancelled,
-                    "appointments_cancelled":appointments_cancelled,"pending_appointments":pending})
+                    "appointments_cancelled":appointments_cancelled})
             match = re.fullmatch(r"/blackouts/(\d+)",path)
             if match and method == "DELETE":
                 cur.execute("DELETE FROM doctor_blackouts WHERE blackout_id=%s AND doctor_id=%s",(int(match.group(1)),doctor_id))
@@ -1065,10 +942,9 @@ def _handle_api(event, context):
                 status = (query.get("status") or "").upper()
                 if status and status not in APPOINTMENT_STATUSES:
                     raise ValueError("status must be one of " + ", ".join(sorted(APPOINTMENT_STATUSES)))
-                start_text, end_text = slot_store.iso_utc(start), slot_store.iso_utc(end)
-                items = [i for i in store.list_for_doctor(_appointments_table(), doctor_id, start_text, end_text)
-                         if i["start_time_utc"] < end_text and store.status_matches(i["status"], status)]
-                rows = _doctor_appointment_rows(cur, items)
+                found = [r for r in shared.appointments_for_doctor(cur, doctor_id, start, end)
+                         if shared.status_matches(r["status"], status)]
+                rows = _doctor_appointment_rows(cur, found)
                 conn.commit()
                 return response(200,{"appointments":rows})
 
@@ -1076,19 +952,18 @@ def _handle_api(event, context):
             if match and method == "POST":
                 outcome = str(body.get("outcome") or body.get("status") or "").upper()
                 if outcome == "CANCELLED":
-                    outcome = store.CANCELLED_BY_DOCTOR
-                if outcome not in {store.CONFIRMED, store.COMPLETED, store.NO_SHOW, store.CANCELLED_BY_DOCTOR}:
+                    outcome = shared.CANCELLED_BY_DOCTOR
+                if outcome not in {shared.CONFIRMED, shared.COMPLETED, shared.NO_SHOW, shared.CANCELLED_BY_DOCTOR}:
                     raise ValueError("status must be CONFIRMED, COMPLETED, NO_SHOW or CANCELLED")
                 appointment_id = match.group(1)
-                table = _appointments_table()
-                item = store.get_appointment(table, appointment_id)
-                if not item or str(item.get("doctor_id")) != str(doctor_id):
+                item = shared.get_appointment(cur, appointment_id, for_update=True)
+                if not item or int(item.get("doctor_id")) != int(doctor_id):
                     _log_event("appointment_outcome_rejected", logging.WARNING, doctor_id=doctor_id,
                                appointment_id=appointment_id, outcome=outcome)
                     return response(404,{"message":"Appointment not found"})
                 updated = _set_doctor_status(conn, cur, doctor_id, item, outcome)
                 return response(200,{"message":("Appointment cancelled and refunded in full"
-                                                if outcome == store.CANCELLED_BY_DOCTOR
+                                                if outcome == shared.CANCELLED_BY_DOCTOR
                                                 else f"Appointment marked {outcome}"),
                                      "appointment_id":appointment_id,"status":updated["status"]})
 
@@ -1126,9 +1001,9 @@ def _handle_api(event, context):
 
 
 def materialize_doctor(doctor_id, start_day=None, days=30):
-    """Create/refresh this doctor's slots (RDS) for the rolling window starting at start_day.
+    """Create/refresh this doctor's slots (DynamoDB slot-state) for the rolling window from start_day.
 
-    The work is done by shared/slot_generation.py, the same code the scheduled
+    The work is done by medislot_shared.materialize_doctor_slots, the same code the scheduled
     slot-materializer Lambda runs.
     """
     conn = db_connect()
@@ -1157,11 +1032,7 @@ def materializer_handler(event, context):
     summaries = []
     try:
         with conn.cursor() as cur:
-            cur.execute("""SELECT d.user_id AS doctor_id, COALESCE((SELECT a.timezone_name
-                FROM availability_patterns a WHERE a.doctor_id=d.user_id AND a.is_active=1
-                ORDER BY a.availability_pattern_id LIMIT 1), 'UTC') AS timezone_name
-                FROM doctors d""")
-            doctors = cur.fetchall()
+            doctors = shared.doctors_with_timezones(cur)
     finally:
         conn.close()
     _log_event("slot_materialisation_started", doctors=len(doctors))
@@ -1187,25 +1058,26 @@ def mark_no_shows(now=None):
     """Mark every appointment still CONFIRMED 30 minutes after its slot end as NO_SHOW.
 
     Uses the doctor's own NO_SHOW rule (_set_doctor_status): conditional status change plus the
-    0% ledger row. Running it twice changes nothing the second time.
+    0% ledger row.
+    Running it twice changes nothing the second time.
     """
     now = now or datetime.now(timezone.utc)
     cutoff = (now - timedelta(minutes=NO_SHOW_GRACE_MINUTES)).replace(microsecond=0)
-    cutoff_iso = cutoff.isoformat().replace("+00:00", "Z")
-    first_iso = (cutoff - timedelta(days=NO_SHOW_LOOKBACK_DAYS)).isoformat().replace("+00:00", "Z")
-    table = _appointments_table()
-    candidates = [i for i in store.list_by_status(table, store.CONFIRMED, first_iso, cutoff_iso)
-                  if str(i.get("end_time_utc", "")) <= cutoff_iso]
+    first = cutoff - timedelta(days=NO_SHOW_LOOKBACK_DAYS)
     marked = 0
     conn = db_connect()
     try:
         with conn.cursor() as cur:
-            for item in candidates:
+            candidates = [r for r in shared.appointments_by_status(cur, shared.CONFIRMED, first, cutoff)
+                          if shared.iso_utc(r["scheduled_end_utc"]) <= shared.iso_utc(cutoff)]
+            conn.commit()
+            for row in candidates:
                 try:
-                    _set_doctor_status(conn, cur, int(item["doctor_id"]), item, store.NO_SHOW)
+                    _set_doctor_status(conn, cur, int(row["doctor_id"]), row, shared.NO_SHOW)
                     marked += 1
                 except ValueError as exc:  # changed meanwhile (the doctor marked it, a cancel, ...)
-                    _log_event("no_show_skipped", logging.WARNING, appointment_id=item["appointment_id"],
+                    conn.rollback()
+                    _log_event("no_show_skipped", logging.WARNING, appointment_id=row["appointment_id"],
                                reason=str(exc)[:120])
     finally:
         conn.close()

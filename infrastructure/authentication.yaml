@@ -39,7 +39,7 @@ Parameters:
     Description: S3 key for the patient-domain Lambda package (patient profile, doctor search, slot availability)
   BookingDomainLambdaS3Key:
     Type: String
-    Description: S3 key for the booking-domain Lambda package (booking, cancellation, refunds)
+    Description: S3 key for the booking-domain Lambda package (booking, cancellation, refunds, waitlists)
 
   LogRetentionInDays:
     Type: Number
@@ -454,9 +454,15 @@ Resources:
           DB_SECRET_ARN:
             Fn::ImportValue:
               Fn::Sub: medislot-${EnvironmentName}-DatabaseSecretArn
-          APPOINTMENTS_TABLE_NAME:
+          SLOT_STATE_TABLE_NAME:
             Fn::ImportValue:
-              Fn::Sub: medislot-${EnvironmentName}-AppointmentsTableName
+              Fn::Sub: medislot-${EnvironmentName}-SlotStateTableName
+          WAITLISTS_TABLE_NAME:
+            Fn::ImportValue:
+              Fn::Sub: medislot-${EnvironmentName}-WaitlistsTableName
+          OFFERS_TABLE_NAME:
+            Fn::ImportValue:
+              Fn::Sub: medislot-${EnvironmentName}-OffersTableName
           ASSETS_BUCKET:
             Fn::ImportValue:
               Fn::Sub: medislot-${EnvironmentName}-AssetsBucketName
@@ -1007,6 +1013,10 @@ Resources:
           DB_SECRET_ARN:
             Fn::ImportValue:
               Fn::Sub: medislot-${EnvironmentName}-DatabaseSecretArn
+          # Slots are written to the DynamoDB slot-state table.
+          SLOT_STATE_TABLE_NAME:
+            Fn::ImportValue:
+              Fn::Sub: medislot-${EnvironmentName}-SlotStateTableName
 
   SlotMaterializerSchedule:
     Type: AWS::Events::Rule
@@ -1105,9 +1115,15 @@ Resources:
           DB_SECRET_ARN:
             Fn::ImportValue:
               Fn::Sub: medislot-${EnvironmentName}-DatabaseSecretArn
-          APPOINTMENTS_TABLE_NAME:
+          SLOT_STATE_TABLE_NAME:
             Fn::ImportValue:
-              Fn::Sub: medislot-${EnvironmentName}-AppointmentsTableName
+              Fn::Sub: medislot-${EnvironmentName}-SlotStateTableName
+          WAITLISTS_TABLE_NAME:
+            Fn::ImportValue:
+              Fn::Sub: medislot-${EnvironmentName}-WaitlistsTableName
+          OFFERS_TABLE_NAME:
+            Fn::ImportValue:
+              Fn::Sub: medislot-${EnvironmentName}-OffersTableName
           ASSETS_BUCKET:
             Fn::ImportValue:
               Fn::Sub: medislot-${EnvironmentName}-AssetsBucketName
@@ -1313,7 +1329,7 @@ Resources:
         - Key: Environment
           Value: !Ref EnvironmentName
       FunctionName: !Sub medislot-${EnvironmentName}-booking-domain
-      Description: Booking engine with optimistic concurrency, idempotency, cancellation and refunds.
+      Description: Booking engine with conditional seat claims, idempotency, cancellation and refunds, reschedule and waitlists.
       Runtime: python3.12
       Handler: booking_domain.lambda_handler
       Role:
@@ -1344,9 +1360,15 @@ Resources:
           DB_SECRET_ARN:
             Fn::ImportValue:
               Fn::Sub: medislot-${EnvironmentName}-DatabaseSecretArn
-          APPOINTMENTS_TABLE_NAME:
+          SLOT_STATE_TABLE_NAME:
             Fn::ImportValue:
-              Fn::Sub: medislot-${EnvironmentName}-AppointmentsTableName
+              Fn::Sub: medislot-${EnvironmentName}-SlotStateTableName
+          WAITLISTS_TABLE_NAME:
+            Fn::ImportValue:
+              Fn::Sub: medislot-${EnvironmentName}-WaitlistsTableName
+          OFFERS_TABLE_NAME:
+            Fn::ImportValue:
+              Fn::Sub: medislot-${EnvironmentName}-OffersTableName
           IDEMPOTENCY_TABLE_NAME:
             Fn::ImportValue:
               Fn::Sub: medislot-${EnvironmentName}-IdempotencyTableName

@@ -1,299 +1,358 @@
-"""Blackout dates, doctor status changes (cancel / complete / no-show) and the Cancelled list filter.
+"""Doctor API on the new layout: slot cancel, blackouts, appointment status changes, appointment
+lists, consultation-type protection, availability and slot materialisation.
 
-All tests run on in-memory fakes (tests/fakes_booking.py): nothing touches a real database or AWS.
+Slots are DynamoDB slot-state items; appointments are RDS rows (SQLite fake with the sample data
+of database/schema.sql). All tests run on in-memory fakes: nothing touches a real database or AWS.
 """
 import json
-import os
-import sys
 import unittest
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
-from pathlib import Path
+from datetime import date, datetime, time, timedelta, timezone
 from unittest import mock
+from zoneinfo import ZoneInfo
 
-ROOT = Path(__file__).resolve().parents[1]
-for _sub in ("shared", "auth", "doctor", "patient"):
-    sys.path.insert(0, str(ROOT / "src" / "lambdas" / _sub))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-for key, value in {
-    "AWS_DEFAULT_REGION": "ap-south-1", "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test",
-    "DB_HOST_PARAMETER": "h", "DB_PORT_PARAMETER": "p", "DB_NAME_PARAMETER": "n",
-    "DB_USERNAME_PARAMETER": "u", "DB_SECRET_ARN": "arn", "APPOINTMENTS_TABLE_NAME": "appointments",
-    "ASSETS_BUCKET": "bucket",
-}.items():
-    os.environ.setdefault(key, value)
+from fakes_workflows import Harness, ROOT  # noqa: I001 (sets up paths and stubs)
+import doctor_domain as dd
+import medislot_shared as shared
 
-import aws_stubs  # noqa: E402,F401
-import appointment_store as store  # noqa: E402
-import booking_domain as bd  # noqa: E402
-import doctor_domain as dd  # noqa: E402
-from fakes_booking import FakeConn, FakeDynamo, FakeRds, appointments_table, slot_row  # noqa: E402
+UTC = timezone.utc
+TZ = ZoneInfo("Asia/Kolkata")
+TODAY = datetime.now(TZ).date()
 
 
-def appointment_item(aid, slot_id="7#1#X", patient=100, hours=24, status="CONFIRMED", fee="500.00"):
-    start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=hours)
-    return {"appointment_id": str(aid), "patient_id": str(patient), "doctor_id": "7", "slot_id": slot_id,
-            "consultation_type_id": "1", "consultation_name": "Quick Consult", "status": status,
-            "start_time_utc": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "end_time_utc": (start + timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "fee_amount": fee, "doctor_name": "Asha Rao", "created_at": "2026-11-01T00:00:00Z",
-            "updated_at": "2026-11-01T00:00:00Z"}
-
-
-class DoctorConn(FakeConn):
-    """Fake connection that also answers the lookups every doctor request makes."""
-    blackout_rows = 0
-
-    def execute(self, sql, args=None):
-        n = " ".join(sql.split())
-        if n.startswith("SELECT user_id FROM doctors"):
-            self._one = {"user_id": int(args[0])}
-            return
-        if n.startswith("SELECT 1 FROM doctor_blackouts"):
-            self._one = {"1": 1} if DoctorConn.blackout_rows else None
-            return
-        if n.startswith("INSERT INTO doctor_blackouts"):
-            self.lastrowid = 55
-            return
-        super().execute(sql, args)
-
-
-class Base(unittest.TestCase):
-    def setUp(self):
-        DoctorConn.blackout_rows = 0
-        self.appts = appointments_table()
-        self.events, self.metrics = [], []
-        self._saved = {name: getattr(dd, name) for name in
-                       ("ddb", "db_connect", "_refresh_slots", "_sleep", "publish_event", "emit_metric")}
-        dd.ddb = FakeDynamo(appointments=self.appts)
-        dd._sleep = lambda s: None
-        dd.publish_event = lambda kind, detail: self.events.append((kind, detail))
-        dd.emit_metric = lambda name, value=1, unit="Count", **dims: self.metrics.append((name, value, dims))
-        self.addCleanup(self.restore)
-
-    def restore(self):
-        for name, value in self._saved.items():
-            setattr(dd, name, value)
-
-    def call(self, rds, method, path, body=None, query=None):
-        conn = DoctorConn(rds)
-        dd.db_connect = lambda: conn
-        dd._refresh_slots = lambda doctor_id: {"refreshed": True}
-        event = {"httpMethod": method, "path": path, "resource": path, "body": json.dumps(body or {}),
-                 "queryStringParameters": query,
-                 "requestContext": {"authorizer": {"userId": "7", "role": "DOCTOR"}}}
-        result = dd.lambda_handler(event, None)
-        return result["statusCode"], json.loads(result["body"])
-
-    def add(self, aid, **kw):
-        item = appointment_item(aid, **kw)
-        self.appts.items[item["appointment_id"]] = item
-        return item
-
-
-class BlackoutTests(Base):
-    """Adding a blackout date deletes that day's slots; booked ones are cancelled and refunded in full."""
-
-    def day_of(self, slot_id, hours=48, **kw):
-        return slot_row(slot_id, doctor_id=7, ctype=1, hours_ahead=hours, **kw)
-
-    def test_unbooked_slots_of_that_day_are_deleted_and_other_days_are_kept(self):
-        target = self.day_of("7#1#A", 48)
-        same_day = self.day_of("7#1#B", 48, start=target["start_time_utc"] + timedelta(hours=2))
-        other_day = self.day_of("7#1#C", 96)
-        rds = FakeRds(slots=[target, same_day, other_day])
-        status, body = self.call(rds, "POST", "/doctors/me/blackouts",
-                                 {"blackout_date": target["slot_date"].isoformat(), "reason": "Leave"})
-        self.assertEqual(status, 201)
-        self.assertEqual((body["slots_deleted"], body["slots_cancelled"], body["appointments_cancelled"]), (2, 0, 0))
-        self.assertEqual(sorted(rds.slots), ["7#1#C"])
-
-    def test_a_booked_slot_is_cancelled_and_every_patient_is_refunded_in_full(self):
-        booked = self.day_of("7#1#A", 48, capacity=2, booked=2)
-        empty = self.day_of("7#1#B", 48, start=booked["start_time_utc"] + timedelta(hours=3))
-        rds = FakeRds(slots=[booked, empty])
-        self.add(11, slot_id="7#1#A", patient=101)
-        self.add(12, slot_id="7#1#A", patient=102)
-        self.appts.items["HOLD#7#1#A#101"] = {"appointment_id": "HOLD#7#1#A#101", "held_appointment_id": "11"}
-        status, body = self.call(rds, "POST", "/doctors/me/blackouts", {"blackout_date": booked["slot_date"].isoformat()})
-        self.assertEqual(status, 201)
-        self.assertEqual((body["slots_deleted"], body["slots_cancelled"], body["appointments_cancelled"],
-                          body["pending_appointments"]), (1, 1, 2, 0))
-        self.assertNotIn("7#1#B", rds.slots)                       # the empty slot is gone
-        self.assertEqual(rds.slots["7#1#A"]["status"], "CANCELLED")  # kept as history for the refunds
-        for aid in ("11", "12"):
-            self.assertEqual(self.appts.items[aid]["status"], "CANCELLED_BY_DOCTOR")
-            ledger = rds.ledger[int(aid)]
-            self.assertEqual((ledger["trigger_type"], ledger["refund_amount"], ledger["refund_percent"]),
-                             ("DOCTOR_CANCELLATION", Decimal("500.00"), Decimal("100")))
-        self.assertNotIn("HOLD#7#1#A#101", self.appts.items)
-        self.assertEqual(len([e for e in self.events if e[0] == "AppointmentCancelled"]), 2)
-
-    def test_a_slot_that_is_already_over_stays_as_history(self):
-        start = datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None) - timedelta(hours=3)
-        over = slot_row("7#1#OLD", doctor_id=7, ctype=1, capacity=1, booked=1, start=start)
-        rds = FakeRds(slots=[over])
-        self.add(31, slot_id="7#1#OLD", hours=-3, status="COMPLETED")
-        status, body = self.call(rds, "POST", "/doctors/me/blackouts", {"blackout_date": over["slot_date"].isoformat()})
-        self.assertEqual(status, 201)
-        self.assertEqual((body["slots_cancelled"], body["appointments_cancelled"]), (0, 0))
-        self.assertEqual(rds.slots["7#1#OLD"]["status"], "AVAILABLE")
-        self.assertEqual(self.appts.items["31"]["status"], "COMPLETED")
-        self.assertEqual(rds.ledger, {})
-
-    def test_a_duplicate_blackout_changes_nothing(self):
-        slot = self.day_of("7#1#A", 48)
-        rds = FakeRds(slots=[slot])
-        DoctorConn.blackout_rows = 1
-        status, _ = self.call(rds, "POST", "/doctors/me/blackouts", {"blackout_date": slot["slot_date"].isoformat()})
-        self.assertEqual(status, 409)
-        self.assertIn("7#1#A", rds.slots)
-
-
-class DoctorStatusChangeTests(Base):
-    """The status dropdown: Completed, No-show and Cancelled (Confirmed is the starting point)."""
+class DoctorHarness(Harness):
+    doctor = 101
 
     def setUp(self):
         super().setUp()
-        self.rds = FakeRds(slots=[slot_row("7#1#X", doctor_id=7, ctype=1, capacity=2, booked=2, hours_ahead=24)])
+        patches = [mock.patch.object(dd, "db_connect", self.rds.connect),
+                   mock.patch.object(dd, "emit_metric", self.capture_metric),
+                   mock.patch.object(dd, "_sleep", lambda s: None)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
 
-    def outcome(self, aid, value):
-        return self.call(self.rds, "POST", f"/doctors/me/appointments/{aid}/outcome", {"outcome": value})
+    def doctor_call(self, method, path, body=None, query=None, doctor=None, extra=None):
+        event = {"httpMethod": method, "path": path, "resource": path, "body": json.dumps(body or {}),
+                 "queryStringParameters": query,
+                 "requestContext": {"authorizer": {"userId": str(doctor or self.doctor), "role": "DOCTOR"}},
+                 **(extra or {})}
+        result = dd.lambda_handler(event, None)
+        return result["statusCode"], json.loads(result["body"])
 
-    def test_cancelling_one_appointment_refunds_in_full_and_frees_the_seat(self):
-        self.add(11, patient=101)
-        self.add(12, patient=102)
-        self.appts.items["HOLD#7#1#X#101"] = {"appointment_id": "HOLD#7#1#X#101", "held_appointment_id": "11"}
-        status, body = self.outcome(11, "CANCELLED")
+    def doctor_slot(self, hours=48, capacity=2, **kw):
+        """A slot of doctor 101 (Standard Consult, 1200.00)."""
+        return self.add_slot(doctor_id=101, ctype=2, fee="1200.00", capacity=capacity, hours_ahead=hours, **kw)
+
+    def booked(self, slot_id, *patients):
+        for patient in patients:
+            self.assertEqual(self.book(patient, slot_id)[0], 201)
+        return [a["appointment_id"] for a in self.appointments() if a["slot_id"] == slot_id]
+
+    def status_of(self, appointment_id):
+        return self.rds.rows("SELECT status, outcome FROM appointments WHERE appointment_id = %s", (appointment_id,))[0]
+
+
+class SlotCancelTests(DoctorHarness):
+    def test_cancel_slot_closes_it_and_cancels_every_booking(self):
+        slot_id = self.doctor_slot()
+        ids = self.booked(slot_id, 201, 202)
+        status, body = self.doctor_call("DELETE", f"/doctors/me/slots/{slot_id.replace('#', '%23')}")
+        self.assertEqual((status, body["affected_appointments"]), (200, 2))
+        self.assertEqual(self.slot(slot_id)["status"], "CANCELLED")
+        self.assertEqual({self.status_of(i)["status"] for i in ids}, {"CANCELLED_BY_DOCTOR"})
+        cancelled = self.events_of("AppointmentCancelled")
+        self.assertEqual(len(cancelled), 2)
+        self.assertEqual({c["cancelled_by"] for c in cancelled}, {"DOCTOR"})
+        self.assertEqual(self.events_of("SlotSeatFreed"), [])  # closed slot: no seat to free
+        self.assertEqual(self.book(203, slot_id)[1]["code"], "SLOT_UNAVAILABLE")
+
+    def test_cancelling_the_slot_twice_cancels_nobody_twice(self):
+        slot_id = self.doctor_slot()
+        self.booked(slot_id, 201)
+        self.doctor_call("DELETE", f"/doctors/me/slots/{slot_id.replace('#', '%23')}")
+        status, body = self.doctor_call("DELETE", f"/doctors/me/slots/{slot_id.replace('#', '%23')}")
+        self.assertEqual((status, body["affected_appointments"]), (200, 0))
+        self.assertEqual(len(self.events_of("AppointmentCancelled")), 1)
+
+    def test_cancel_slot_of_another_doctor_is_404(self):
+        slot_id = self.add_slot(doctor_id=102)
+        status, _ = self.doctor_call("DELETE", f"/doctors/me/slots/{slot_id.replace('#', '%23')}")
+        self.assertEqual(status, 404)
+        self.assertEqual(self.slot(slot_id)["status"], "AVAILABLE")
+
+    def test_cancel_slot_in_the_past_is_rejected(self):
+        slot_id = self.doctor_slot(hours=-5)
+        status, body = self.doctor_call("DELETE", f"/doctors/me/slots/{slot_id.replace('#', '%23')}")
+        self.assertEqual(status, 400)
+        self.assertIn("already ended", body["message"])
+
+    def test_cancel_slot_uses_the_api_gateway_path_parameter(self):
+        slot_id = self.doctor_slot()
+        status, _ = self.doctor_call("DELETE", "/doctors/me/slots/ignored",
+                                     extra={"pathParameters": {"slotId": slot_id.replace("#", "%23")}})
+        self.assertEqual(status, 200)
+
+
+class BlackoutTests(DoctorHarness):
+    def test_unbooked_slots_of_that_day_are_deleted_and_booked_ones_cancelled(self):
+        day_start = datetime.combine(TODAY + timedelta(days=3), time(10, 0), TZ)
+        empty = self.doctor_slot(start=day_start)
+        full = self.doctor_slot(start=day_start + timedelta(hours=2))
+        other_day = self.doctor_slot(start=day_start + timedelta(days=1))
+        [appointment_id] = self.booked(full, 201)
+        status, body = self.doctor_call("POST", "/doctors/me/blackouts",
+                                        {"blackout_date": (TODAY + timedelta(days=3)).isoformat(), "reason": "Leave"})
+        self.assertEqual(status, 201, body)
+        self.assertEqual((body["slots_deleted"], body["slots_cancelled"], body["appointments_cancelled"]), (1, 1, 1))
+        self.assertIsNone(self.slot(empty))
+        self.assertEqual(self.slot(full)["status"], "CANCELLED")
+        self.assertEqual(self.slot(other_day)["status"], "AVAILABLE")
+        self.assertEqual(self.status_of(appointment_id)["status"], "CANCELLED_BY_DOCTOR")
+
+    def test_a_duplicate_blackout_changes_nothing(self):
+        body = {"blackout_date": (TODAY + timedelta(days=5)).isoformat()}
+        self.assertEqual(self.doctor_call("POST", "/doctors/me/blackouts", body)[0], 201)
+        self.assertEqual(self.doctor_call("POST", "/doctors/me/blackouts", body)[0], 409)
+
+
+class DoctorStatusChangeTests(DoctorHarness):
+    def setUp(self):
+        super().setUp()
+        self.slot_id = self.doctor_slot(capacity=2)
+        [self.appointment_id] = self.booked(self.slot_id, 201)
+
+    def set_status(self, value, appointment_id=None, doctor=None):
+        return self.doctor_call("POST", f"/doctors/me/appointments/{appointment_id or self.appointment_id}/outcome",
+                                {"outcome": value}, doctor=doctor)
+
+    def test_cancelling_one_appointment_frees_its_seat(self):
+        status, body = self.set_status("CANCELLED")
         self.assertEqual((status, body["status"]), (200, "CANCELLED_BY_DOCTOR"))
-        self.assertEqual(self.appts.items["11"]["status"], "CANCELLED_BY_DOCTOR")
-        self.assertEqual(self.appts.items["12"]["status"], "CONFIRMED")      # the other patient is untouched
-        ledger = self.rds.ledger[11]
-        self.assertEqual((ledger["trigger_type"], ledger["refund_amount"]), ("DOCTOR_CANCELLATION", Decimal("500.00")))
-        slot = self.rds.slots["7#1#X"]
-        self.assertEqual((slot["booked_count"], slot["status"]), (1, "AVAILABLE"))  # the slot stays open
-        self.assertNotIn("HOLD#7#1#X#101", self.appts.items)
-        kinds = [e[0] for e in self.events]
-        self.assertEqual((kinds.count("AppointmentCancelled"), kinds.count("SlotSeatFreed")), (1, 1))
-        self.assertIn(("CancellationsByTier", 1, {"Tier": "DOCTOR_CANCELLED"}), self.metrics)
+        self.assertEqual(self.slot(self.slot_id)["booked_count"], 0)
+        self.assertEqual(self.slot(self.slot_id)["status"], "AVAILABLE")  # the slot stays open for others
+        self.assertEqual(self.events_of("SlotSeatFreed")[0]["slot_id"], self.slot_id)
 
-    def test_the_word_cancelled_by_doctor_is_accepted_too(self):
-        self.add(11)
-        self.assertEqual(self.outcome(11, "CANCELLED_BY_DOCTOR")[0], 200)
-
-    def test_pressing_cancel_twice_never_refunds_or_frees_a_seat_twice(self):
-        self.add(11)
-        self.assertEqual(self.outcome(11, "CANCELLED")[0], 200)
-        self.assertEqual(self.outcome(11, "CANCELLED")[0], 200)
-        self.assertEqual(len(self.rds.ledger), 1)
-        self.assertEqual(self.rds.slots["7#1#X"]["booked_count"], 1)
-        self.assertEqual([e[0] for e in self.events].count("AppointmentCancelled"), 1)
-
-    def test_a_patient_cancelled_appointment_cannot_be_cancelled_by_the_doctor(self):
-        self.add(11, status="CANCELLED_BY_PATIENT")
-        status, body = self.outcome(11, "CANCELLED")
-        self.assertEqual(status, 400)
-        self.assertIn("cannot be cancelled", body["message"])
-
-    def test_an_appointment_that_already_ended_cannot_be_cancelled(self):
-        self.add(11, hours=-5)
-        self.assertEqual(self.outcome(11, "CANCELLED")[0], 400)
-        self.assertEqual(self.appts.items["11"]["status"], "CONFIRMED")
-
-    def test_unknown_status_is_refused(self):
-        self.add(11)
-        status, body = self.outcome(11, "PENDING")
-        self.assertEqual(status, 400)
-        self.assertIn("CONFIRMED", body["message"])
+    def test_pressing_cancel_twice_frees_one_seat(self):
+        self.booked(self.slot_id, 202)
+        self.set_status("CANCELLED_BY_DOCTOR")
+        self.assertEqual(self.set_status("CANCELLED")[0], 200)
+        self.assertEqual(self.slot(self.slot_id)["booked_count"], 1)
 
     def test_every_status_can_be_corrected_among_confirmed_completed_no_show(self):
-        self.add(11)
-        self.assertEqual(self.outcome(11, "NO_SHOW")[0], 200)
-        self.assertEqual(self.rds.ledger[11]["trigger_type"], "NO_SHOW")
-        self.assertEqual(self.outcome(11, "COMPLETED")[0], 200)          # wrong click, corrected
-        item = self.appts.items["11"]
-        self.assertEqual(item["status"], "COMPLETED")
-        self.assertNotIn("refund_tier", item)
-        self.assertEqual(self.rds.ledger, {})                            # the 0% no-show row is gone
-        self.assertEqual(self.outcome(11, "CONFIRMED")[0], 200)
-        self.assertEqual(self.appts.items["11"]["status"], "CONFIRMED")
-        self.assertNotIn("outcome", self.appts.items["11"])
+        for value, outcome in (("COMPLETED", "COMPLETED"), ("NO_SHOW", "NO_SHOW"), ("CONFIRMED", None),
+                               ("NO_SHOW", "NO_SHOW"), ("COMPLETED", "COMPLETED")):
+            self.assertEqual(self.set_status(value)[0], 200, value)
+            self.assertEqual(self.status_of(self.appointment_id), {"status": value, "outcome": outcome})
 
-    def test_a_no_show_can_still_be_cancelled_with_a_full_refund(self):
-        self.add(11)
-        self.outcome(11, "NO_SHOW")
-        self.assertEqual(self.outcome(11, "CANCELLED")[0], 200)
-        self.assertEqual(self.rds.ledger[11]["trigger_type"], "DOCTOR_CANCELLATION")
-        self.assertEqual(self.rds.ledger[11]["refund_amount"], Decimal("500.00"))
+    def test_a_no_show_can_still_be_cancelled(self):
+        self.set_status("NO_SHOW")
+        self.assertEqual(self.set_status("CANCELLED")[0], 200)
+        self.assertEqual(self.status_of(self.appointment_id), {"status": "CANCELLED_BY_DOCTOR", "outcome": None})
 
     def test_a_cancelled_appointment_cannot_be_reopened(self):
-        self.add(11, status="CANCELLED_BY_DOCTOR")
-        status, body = self.outcome(11, "COMPLETED")
+        self.call("POST", f"/appointments/{self.appointment_id}/cancel", 201, {})
+        self.assertEqual(self.set_status("COMPLETED")[0], 400)
+        self.assertEqual(self.set_status("CANCELLED")[0], 400)  # a patient's cancellation stays theirs
+        self.assertEqual(self.status_of(self.appointment_id)["status"], "CANCELLED_BY_PATIENT")
+
+    def test_an_appointment_that_already_ended_cannot_be_cancelled(self):
+        past = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=2)
+        self.rds.execute("UPDATE appointments SET scheduled_start_utc = %s, scheduled_end_utc = %s",
+                         (past, past + timedelta(minutes=30)))
+        status, body = self.set_status("CANCELLED")
         self.assertEqual(status, 400)
-        self.assertIn("final", body["message"])
+        self.assertIn("already ended", body["message"])
 
-    def test_completed_and_no_show_still_work(self):
-        self.add(11)
-        self.add(12)
-        self.assertEqual(self.outcome(11, "COMPLETED")[0], 200)
-        self.assertEqual(self.outcome(12, "NO_SHOW")[0], 200)
-        self.assertEqual((self.appts.items["11"]["status"], self.appts.items["12"]["status"]), ("COMPLETED", "NO_SHOW"))
-
-    def test_a_completed_appointment_can_be_changed_to_no_show(self):
-        self.add(11, status="COMPLETED")
-        self.assertEqual(self.outcome(11, "NO_SHOW")[0], 200)
-        self.assertEqual(self.appts.items["11"]["status"], "NO_SHOW")
+    def test_unknown_status_is_refused(self):
+        self.assertEqual(self.set_status("LOST")[0], 400)
 
     def test_another_doctors_appointment_is_not_found(self):
-        self.add(11)
-        self.appts.items["11"]["doctor_id"] = "99"
-        self.assertEqual(self.outcome(11, "CANCELLED")[0], 404)
+        self.assertEqual(self.set_status("COMPLETED", doctor=102)[0], 404)
 
 
-class CancelledFilterTests(Base):
-    """One Cancelled filter shows both kinds of cancellation, for patients and for doctors."""
+class DoctorRefundTests(DoctorHarness):
+    def ledger(self):
+        return {r["appointment_id"]: r for r in self.rds.rows("SELECT * FROM refund_ledger")}
 
-    def fill(self):
-        self.add(1, status="CONFIRMED")
-        self.add(2, status="CANCELLED_BY_PATIENT")
-        self.add(3, status="CANCELLED_BY_DOCTOR")
-        self.add(4, status="COMPLETED")
-        self.add(5, status="NO_SHOW")
+    def test_cancelling_a_slot_refunds_every_patient_in_full(self):
+        slot_id = self.doctor_slot()
+        ids = self.booked(slot_id, 201, 202)
+        status, body = self.doctor_call("DELETE", f"/doctors/me/slots/{slot_id.replace('#', '%23')}")
+        self.assertEqual(body["refunded_in_full"], 2)
+        ledger = self.ledger()
+        for appointment_id in ids:
+            self.assertEqual((ledger[appointment_id]["trigger_type"], ledger[appointment_id]["tier"],
+                              ledger[appointment_id]["refund_amount"]), ("DOCTOR_CANCELLATION", "DOCTOR_CANCELLED", 1200))
+        self.assertEqual(self.events_of("AppointmentCancelled")[0]["refund"]["percent"], 100.0)
+        self.doctor_call("DELETE", f"/doctors/me/slots/{slot_id.replace('#', '%23')}")
+        self.assertEqual(len(self.ledger()), 2)  # never refunded twice
 
-    def test_patient_list_cancelled_returns_both_kinds(self):
-        self.fill()
-        result = bd._list_appointments(self.appts, 100, {"status": "CANCELLED", "page_size": "50"})
-        self.assertEqual(sorted(a["status"] for a in result["appointments"]),
-                         ["CANCELLED_BY_DOCTOR", "CANCELLED_BY_PATIENT"])
-        self.assertEqual(result["pagination"]["total"], 2)
+    def test_no_show_writes_a_zero_row_that_a_correction_removes(self):
+        [appointment_id] = self.booked(self.doctor_slot(), 201)
+        path = f"/doctors/me/appointments/{appointment_id}/outcome"
+        self.doctor_call("POST", path, {"outcome": "NO_SHOW"})
+        row = self.ledger()[appointment_id]
+        self.assertEqual((row["trigger_type"], row["refund_amount"], row["tier"]), ("NO_SHOW", 0, "NO_SHOW"))
+        self.doctor_call("POST", path, {"outcome": "NO_SHOW"})
+        self.assertEqual(len(self.ledger()), 1)
+        self.doctor_call("POST", path, {"outcome": "COMPLETED"})
+        self.assertEqual(self.ledger(), {})
 
-    def test_patient_list_exact_status_still_works(self):
-        self.fill()
-        result = bd._list_appointments(self.appts, 100, {"status": "CANCELLED_BY_PATIENT"})
-        self.assertEqual([a["appointment_id"] for a in result["appointments"]], ["2"])
+    def test_cancelling_a_no_show_replaces_its_row_with_a_full_refund(self):
+        [appointment_id] = self.booked(self.doctor_slot(), 201)
+        path = f"/doctors/me/appointments/{appointment_id}/outcome"
+        self.doctor_call("POST", path, {"outcome": "NO_SHOW"})
+        status, body = self.doctor_call("POST", path, {"outcome": "CANCELLED"})
+        self.assertEqual(body["message"], "Appointment cancelled and refunded in full")
+        row = self.ledger()[appointment_id]
+        self.assertEqual((row["trigger_type"], row["refund_amount"]), ("DOCTOR_CANCELLATION", 1200))
 
-    def test_patient_list_rejects_an_unknown_status(self):
-        with self.assertRaises(bd.ApiError):
-            bd._list_appointments(self.appts, 100, {"status": "BOGUS"})
+    def test_doctor_list_shows_the_refund(self):
+        [appointment_id] = self.booked(self.doctor_slot(), 201)
+        self.doctor_call("POST", f"/doctors/me/appointments/{appointment_id}/outcome", {"outcome": "CANCELLED"})
+        body = self.doctor_call("GET", "/doctors/me/appointments",
+                                query={"from": TODAY.isoformat(), "to": (TODAY + timedelta(days=5)).isoformat()})[1]
+        self.assertEqual(body["appointments"][0]["refund"]["amount"], 1200.0)
 
-    def test_doctor_list_cancelled_returns_both_kinds(self):
-        self.fill()
-        rows = lambda cursor, items: [{"appointment_id": i["appointment_id"], "status": i["status"]} for i in items]
-        today = datetime.now(timezone.utc).date()
-        query = {"from": (today - timedelta(days=1)).isoformat(), "to": (today + timedelta(days=5)).isoformat(),
-                 "status": "CANCELLED"}
-        with mock.patch.object(dd, "_doctor_appointment_rows", rows):
-            status, body = self.call(FakeRds(), "GET", "/doctors/me/appointments", query=query)
+
+class AppointmentListTests(DoctorHarness):
+    def test_doctor_list_and_cancelled_filter(self):
+        slot_id = self.doctor_slot(capacity=3)
+        ids = self.booked(slot_id, 201, 202)
+        self.call("POST", f"/appointments/{ids[0]}/cancel", 201, {})
+        first, last = TODAY.isoformat(), (TODAY + timedelta(days=5)).isoformat()
+        status, body = self.doctor_call("GET", "/doctors/me/appointments", query={"from": first, "to": last})
         self.assertEqual(status, 200)
-        self.assertEqual(sorted(a["status"] for a in body["appointments"]),
-                         ["CANCELLED_BY_DOCTOR", "CANCELLED_BY_PATIENT"])
+        self.assertEqual(len(body["appointments"]), 2)
+        row = [a for a in body["appointments"] if a["status"] == "CONFIRMED"][0]
+        self.assertEqual((row["first_name"], row["fee"], row["consultation_name"]), ("Ishita", 1200.0, "Standard Consult"))
+        status, body = self.doctor_call("GET", "/doctors/me/appointments",
+                                        query={"from": first, "to": last, "status": "CANCELLED"})
+        self.assertEqual([a["status"] for a in body["appointments"]], ["CANCELLED_BY_PATIENT"])
+        self.assertIsNotNone(body["appointments"][0]["cancelled_at"])
 
 
-class SlotStateTableRemovedTests(unittest.TestCase):
-    def test_the_old_dynamodb_slot_table_is_gone_from_the_templates(self):
-        text = "".join(p.read_text() for p in (ROOT / "infrastructure").glob("*.yaml"))
-        self.assertNotIn("SlotStateTable", text)
-        self.assertNotIn("slot-state", text)
+class ConsultationTypeProtectionTests(DoctorHarness):
+    def test_deactivate_is_blocked_while_availability_exists(self):
+        status, body = self.doctor_call("DELETE", "/doctors/me/consultation-types/2")
+        self.assertEqual(status, 409)
+        self.assertIn("until its slots are deleted", body["message"])
+
+    def test_deactivate_is_blocked_while_future_bookings_exist(self):
+        self.rds.execute("UPDATE availability_patterns SET is_active = 0 WHERE doctor_id = 101 AND consultation_type_id = 2")
+        self.booked(self.doctor_slot(), 201)
+        status, body = self.doctor_call("DELETE", "/doctors/me/consultation-types/2")
+        self.assertEqual(status, 409)
+        self.assertIn("upcoming booked", body["message"])
+
+    def test_deactivate_works_once_nothing_depends_on_it(self):
+        self.rds.execute("UPDATE availability_patterns SET is_active = 0 WHERE doctor_id = 101 AND consultation_type_id = 2")
+        [appointment_id] = self.booked(self.doctor_slot(), 201)
+        self.call("POST", f"/appointments/{appointment_id}/cancel", 201, {})
+        self.assertEqual(self.doctor_call("DELETE", "/doctors/me/consultation-types/2")[0], 200)
+        self.assertEqual(self.rds.rows("SELECT is_active FROM doctor_consultation_types WHERE doctor_id = 101 "
+                                       "AND consultation_type_id = 2")[0]["is_active"], 0)
+
+
+class MaterialiserTests(DoctorHarness):
+    def test_materialise_creates_slot_state_items_from_the_sample_patterns(self):
+        summary = dd.materialize_doctor(101, None, 14)
+        self.assertGreater(summary["created"], 0)
+        items = [i for i in self.tables["slot_state"].all() if i["doctor_id"] == "101"]
+        self.assertEqual(len(items), summary["created"])
+        item = items[0]
+        for attribute in ("slot_id", "doctor_id", "slot_date", "consultation_type_id", "consultation_name",
+                          "availability_pattern_id", "start_time_utc", "end_time_utc", "timezone", "local_date",
+                          "local_start", "duration_minutes", "fee", "capacity", "booked_count", "status",
+                          "start_at_utc", "end_at_utc", "timezone_name", "updated_at"):
+            self.assertIn(attribute, item)   # exactly the attributes of the ER diagram
+        self.assertEqual(set(item), {"slot_id", "doctor_id", "slot_date", "consultation_type_id", "consultation_name",
+                                     "availability_pattern_id", "start_time_utc", "end_time_utc", "timezone",
+                                     "local_date", "local_start", "duration_minutes", "fee", "capacity",
+                                     "booked_count", "status", "start_at_utc", "end_at_utc", "timezone_name",
+                                     "updated_at"})
+
+    def test_materialise_is_idempotent_and_never_touches_booked_counters(self):
+        dd.materialize_doctor(101, None, 14)
+        some = sorted(i["slot_id"] for i in self.tables["slot_state"].all())[0]
+        self.assertEqual(self.book(201, some)[0], 201)
+        again = dd.materialize_doctor(101, None, 14)
+        self.assertEqual(again["created"], 0)
+        self.assertEqual(self.slot(some)["booked_count"], 1)
+
+    def test_materialise_never_starts_before_today(self):
+        result = shared.materialize_doctor_slots(self.rds.connect(), 101, TODAY - timedelta(days=5), 3)
+        self.assertGreaterEqual(date.fromisoformat(result["start_date"]), TODAY)
+
+    def test_a_removed_pattern_withdraws_its_unbooked_slots(self):
+        dd.materialize_doctor(101, None, 14)
+        before = len(self.tables["slot_state"].all())
+        self.rds.execute("UPDATE availability_patterns SET is_active = 0 WHERE availability_pattern_id = 1")
+        summary = dd.materialize_doctor(101, None, 14)
+        self.assertGreater(summary["removed"], 0)
+        self.assertEqual(len(self.tables["slot_state"].all()), before - summary["removed"])
+
+    def test_availability_post_through_the_api(self):
+        status, body = self.doctor_call("POST", "/doctors/me/availability", {
+            "weekday": 6, "start_time": "09:00", "end_time": "10:00", "timezone_name": "Asia/Kolkata",
+            "consultation_type_id": 2})
+        self.assertEqual(status, 201, body)
+        self.assertTrue(self.rds.rows("SELECT 1 FROM availability_patterns WHERE doctor_id = 101 AND weekday = 6"))
+
+    def test_overlapping_availability_is_rejected(self):
+        status, body = self.doctor_call("POST", "/doctors/me/availability", {
+            "weekday": 0, "start_time": "10:00", "end_time": "11:00", "timezone_name": "Asia/Kolkata",
+            "consultation_type_id": 3})
+        self.assertEqual(status, 400)
+        self.assertIn("overlaps", body["message"])
+
+
+class WeekScheduleTests(DoctorHarness):
+    def test_week_returns_one_entry_per_day_with_slots_and_appointments(self):
+        first = TODAY + timedelta(days=1)
+        slot_id = self.doctor_slot(start=datetime.combine(first, time(10, 0), TZ))
+        self.booked(slot_id, 201)
+        status, body = self.doctor_call("GET", "/doctors/me/schedule",
+                                        query={"from": first.isoformat(), "to": (first + timedelta(days=6)).isoformat()})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(len(body["days"]), 7)
+        day = body["days"][0]
+        self.assertEqual([s["slot_id"] for s in day["slots"]], [slot_id])
+        self.assertEqual(day["slots"][0]["booked_count"], 1)
+        self.assertEqual([a["first_name"] for a in day["appointments"]], ["Aarav"])
+        self.assertEqual(body["summary"]["appointments"], 1)
+
+    def test_range_view_uses_the_shared_slot_function(self):
+        with mock.patch.object(shared, "get_slots", return_value=[]) as get_slots:
+            self.doctor_call("GET", "/doctors/me/schedule", query={"from": TODAY.isoformat()})
+        self.assertEqual(get_slots.call_args.args[-1], shared.VIEWER_DOCTOR)
+
+    def test_reversed_or_long_ranges_are_rejected(self):
+        self.assertEqual(self.doctor_call("GET", "/doctors/me/schedule",
+                                          query={"from": "2026-11-08", "to": "2026-11-02"})[0], 400)
+        self.assertEqual(self.doctor_call("GET", "/doctors/me/schedule",
+                                          query={"from": "2026-11-01", "to": "2026-12-31"})[0], 400)
+
+    def test_past_day_shows_only_slots_that_held_patients(self):
+        yesterday = TODAY - timedelta(days=1)
+        kept = self.doctor_slot(start=datetime.combine(yesterday, time(9, 0), TZ), booked=1)
+        self.doctor_slot(start=datetime.combine(yesterday, time(11, 0), TZ))
+        status, body = self.doctor_call("GET", "/doctors/me/schedule", query={"date": yesterday.isoformat()})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "PAST")
+        self.assertEqual([s["slot_id"] for s in body["slots"]], [kept])
+
+
+class TemplateTests(unittest.TestCase):
+    def test_the_templates_define_the_dynamodb_tables_of_the_er_diagram(self):
+        data = (ROOT / "infrastructure" / "data.yaml").read_text()
+        for table in ("refresh-tokens", "slot-state", "idempotency", "waitlists", "offers", "notification-log"):
+            self.assertIn(f'TableName: !Sub "medislot-${{EnvironmentName}}-{table}"', data)
+        self.assertNotIn('-appointments"', data)
+        self.assertNotIn("notification-dispatch-log", data)
+        for index in ("DoctorDateIndex", "WaitingQueueIndex", "PatientWaitlistIndex", "PatientOffersIndex",
+                      "RetryQueueIndex", "RefreshTokenHashIndex"):
+            self.assertIn(f"IndexName: {index}", data)
 
 
 if __name__ == "__main__":

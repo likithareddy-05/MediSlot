@@ -1,7 +1,10 @@
 -- ============================================================
--- MediSlot: Initial Authentication Database Schema
--- Milestone 2 - Foundation and Authentication
--- Database: Amazon RDS for MySQL
+-- MediSlot: Amazon RDS for MySQL schema (11 tables)
+--   users, patients, doctors, hospitals, specializations, consultation_types,
+--   doctor_consultation_types, availability_patterns, doctor_blackouts, appointments,
+--   refund_ledger
+-- Slots, waitlists, hold offers, idempotency records, refresh tokens and the
+-- notification log are DynamoDB tables (infrastructure/data.yaml).
 -- ============================================================
 --
 -- Doctor license number format:
@@ -445,71 +448,60 @@ CREATE TABLE IF NOT EXISTS doctor_blackouts (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- ============================================================
--- SLOTS (Milestone 5): the bookable time slots, kept in RDS.
--- Appointments live in DynamoDB (table "appointments"); this table holds the
--- seat counter they compete for.
+-- APPOINTMENTS
+-- One row per booking. The relational source of truth for who booked which doctor,
+-- consultation and time. The bookable time slots themselves (capacity, booked_count,
+-- status) live in the DynamoDB table medislot-<env>-slot-state; appointments.slot_id
+-- is the logical link to that item (there is no foreign key across the two stores).
 --
--- booked_count and version implement optimistic concurrency control. A booking reads
--- the row, then runs ONE conditional UPDATE:
---   SET booked_count = booked_count + 1, version = version + 1
---   WHERE slot_id = ? AND status = 'AVAILABLE' AND booked_count < capacity AND version = ?
--- MySQL checks the WHERE clause atomically, so two requests can never take the last
--- seat. One affected row means the seat is yours; zero means somebody else changed
--- the slot first and the request re-reads and retries (bounded).
---
--- slot_id is deterministic (doctor#consultation_type#UTC start), so refreshing the
--- slots is idempotent. slot_date is the doctor's local calendar date.
--- status: AVAILABLE | CANCELLED (doctor cancelled it) | REMOVED | BLACKED_OUT
---
--- held_count (Milestone 6): seats reserved for the waitlist. When a seat is given back
--- while patients are waiting, the SAME UPDATE moves it from booked_count to held_count,
--- so normal booking (which needs booked_count + held_count < capacity) can never take it.
--- Each held seat carries at most one live hold offer (see waitlist_offers).
+-- status:  CONFIRMED | RESCHEDULING (a reschedule saga is running) | COMPLETED | NO_SHOW
+--          | CANCELLED_BY_PATIENT | CANCELLED_BY_DOCTOR
+-- outcome: what the doctor recorded after the visit (COMPLETED or NO_SHOW), NULL before.
+-- A patient holds at most one active appointment per slot; the booking engine enforces
+-- it while it holds the patient's row lock (SELECT ... FOR UPDATE on patients).
 -- ============================================================
 
-CREATE TABLE IF NOT EXISTS slots (
-    slot_id VARCHAR(64) NOT NULL,
+CREATE TABLE IF NOT EXISTS appointments (
+    appointment_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     doctor_id BIGINT UNSIGNED NOT NULL,
+    patient_id BIGINT UNSIGNED NOT NULL,
+    slot_id VARCHAR(128) NOT NULL,
     consultation_type_id BIGINT UNSIGNED NOT NULL,
-    availability_pattern_id BIGINT UNSIGNED NULL,
-    slot_date DATE NOT NULL,
-    start_time_utc DATETIME(6) NOT NULL,
-    end_time_utc DATETIME(6) NOT NULL,
-    timezone_name VARCHAR(64) NOT NULL,
-    local_start DATETIME NOT NULL,
-    duration_minutes SMALLINT UNSIGNED NOT NULL,
-    fee DECIMAL(10,2) NOT NULL,
-    capacity SMALLINT UNSIGNED NOT NULL,
-    booked_count SMALLINT UNSIGNED NOT NULL DEFAULT 0,
-    held_count SMALLINT UNSIGNED NOT NULL DEFAULT 0,
-    version INT UNSIGNED NOT NULL DEFAULT 0,
-    status VARCHAR(12) NOT NULL DEFAULT 'AVAILABLE',
+    status VARCHAR(20) NOT NULL DEFAULT 'CONFIRMED',
+    outcome VARCHAR(20) NULL,
+    scheduled_start_utc DATETIME(6) NOT NULL,
+    scheduled_end_utc DATETIME(6) NOT NULL,
     created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (slot_id),
-    KEY idx_slots_doctor_date (doctor_id, slot_date, start_time_utc),
-    KEY idx_slots_doctor_start (doctor_id, start_time_utc),
-    KEY idx_slots_pattern (availability_pattern_id),
-    CONSTRAINT fk_slots_doctor FOREIGN KEY (doctor_id)
+    PRIMARY KEY (appointment_id),
+    KEY idx_appointments_patient_start (patient_id, scheduled_start_utc),
+    KEY idx_appointments_doctor_start (doctor_id, scheduled_start_utc),
+    KEY idx_appointments_slot (slot_id, status),
+    KEY idx_appointments_status_start (status, scheduled_start_utc),
+    KEY idx_appointments_doctor_consultation (doctor_id, consultation_type_id),
+    CONSTRAINT fk_appointments_doctor FOREIGN KEY (doctor_id)
         REFERENCES doctors (user_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    CONSTRAINT fk_slots_doctor_consultation FOREIGN KEY (doctor_id, consultation_type_id)
+    CONSTRAINT fk_appointments_patient FOREIGN KEY (patient_id)
+        REFERENCES patients (user_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    CONSTRAINT fk_appointments_consultation_type FOREIGN KEY (consultation_type_id)
+        REFERENCES consultation_types (consultation_type_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    CONSTRAINT fk_appointments_doctor_consultation FOREIGN KEY (doctor_id, consultation_type_id)
         REFERENCES doctor_consultation_types (doctor_id, consultation_type_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    CONSTRAINT fk_slots_pattern FOREIGN KEY (availability_pattern_id)
-        REFERENCES availability_patterns (availability_pattern_id) ON UPDATE RESTRICT ON DELETE SET NULL,
-    CONSTRAINT chk_slots_status CHECK (status IN ('AVAILABLE','CANCELLED','REMOVED','BLACKED_OUT')),
-    CONSTRAINT chk_slots_capacity CHECK (capacity >= 1),
-    CONSTRAINT chk_slots_booked CHECK (booked_count <= capacity),
-    CONSTRAINT chk_slots_held CHECK (booked_count + held_count <= capacity),
-    CONSTRAINT chk_slots_times CHECK (start_time_utc < end_time_utc)
+    CONSTRAINT chk_appointments_status CHECK (status IN ('CONFIRMED','RESCHEDULING','COMPLETED','NO_SHOW',
+        'CANCELLED_BY_PATIENT','CANCELLED_BY_DOCTOR')),
+    CONSTRAINT chk_appointments_outcome CHECK (outcome IS NULL OR outcome IN ('COMPLETED','NO_SHOW')),
+    CONSTRAINT chk_appointments_times CHECK (scheduled_start_utc < scheduled_end_utc)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
+
 -- ============================================================
--- REFUND LEDGER (Milestone 5)
+-- REFUND LEDGER
 -- One row per cancelled or no-show appointment. Refunds are RECORDED here only;
--- no money moves (there is no payment gateway). The appointment itself lives in
--- DynamoDB, so appointment_id is a plain number (the DynamoDB appointment id) with no foreign key; the
--- slot and start time are copied here so the patient's refund list needs no lookup.
+-- no money moves (there is no payment gateway). The slot and start time are copied so
+-- the patient's refund list needs no slot lookup.
 -- UNIQUE (appointment_id) makes the insert idempotent: nobody is refunded twice.
+-- trigger_type: PATIENT_CANCELLATION (tier from the SSM refund policy) | DOCTOR_CANCELLATION
+--               (always 100%) | NO_SHOW (0%, an audit row only)
 -- ============================================================
 
 CREATE TABLE IF NOT EXISTS refund_ledger (
@@ -517,7 +509,7 @@ CREATE TABLE IF NOT EXISTS refund_ledger (
     appointment_id BIGINT UNSIGNED NOT NULL,
     patient_id BIGINT UNSIGNED NOT NULL,
     doctor_id BIGINT UNSIGNED NOT NULL,
-    slot_id VARCHAR(64) NOT NULL,
+    slot_id VARCHAR(128) NOT NULL,
     scheduled_start_utc DATETIME(6) NOT NULL,
     trigger_type VARCHAR(24) NOT NULL,
     tier VARCHAR(40) NOT NULL,
@@ -532,6 +524,8 @@ CREATE TABLE IF NOT EXISTS refund_ledger (
     UNIQUE KEY uq_refund_appointment (appointment_id),
     KEY idx_refund_patient_created (patient_id, created_at),
     KEY idx_refund_doctor_created (doctor_id, created_at),
+    CONSTRAINT fk_refund_appointment FOREIGN KEY (appointment_id)
+        REFERENCES appointments (appointment_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
     CONSTRAINT fk_refund_patient FOREIGN KEY (patient_id)
         REFERENCES patients (user_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
     CONSTRAINT fk_refund_doctor FOREIGN KEY (doctor_id)
@@ -539,67 +533,6 @@ CREATE TABLE IF NOT EXISTS refund_ledger (
     CONSTRAINT chk_refund_trigger CHECK (trigger_type IN ('PATIENT_CANCELLATION','DOCTOR_CANCELLATION','NO_SHOW')),
     CONSTRAINT chk_refund_percent CHECK (refund_percent BETWEEN 0 AND 100),
     CONSTRAINT chk_refund_amounts CHECK (refund_amount >= 0 AND deduction_amount >= 0 AND refund_amount <= fee_amount)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
-
--- ============================================================
--- WAITLIST (Milestone 6)
--- A patient may join the waitlist of a FULL slot; the line is ordered by join time.
--- status: WAITING -> OFFERED -> PROMOTED (accepted) | EXPIRED (offer not accepted)
---         WAITING/OFFERED -> LEFT (patient left) | CLOSED (slot cancelled or started)
--- `active` is 1 while WAITING or OFFERED and NULL otherwise, so the unique key allows
--- one active entry per patient per slot but any number of finished ones.
--- At most 5 active entries per patient (SSM: /medislot/<env>/waitlist/max-active-per-patient).
--- ============================================================
-
-CREATE TABLE IF NOT EXISTS waitlist_entries (
-    entry_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-    slot_id VARCHAR(64) NOT NULL,
-    patient_id BIGINT UNSIGNED NOT NULL,
-    status VARCHAR(10) NOT NULL DEFAULT 'WAITING',
-    active TINYINT GENERATED ALWAYS AS (IF(status IN ('WAITING','OFFERED'), 1, NULL)) STORED,
-    joined_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
-    PRIMARY KEY (entry_id),
-    UNIQUE KEY uq_waitlist_active (slot_id, patient_id, active),
-    KEY idx_waitlist_queue (slot_id, status, joined_at, entry_id),
-    KEY idx_waitlist_patient (patient_id, status),
-    CONSTRAINT fk_waitlist_slot FOREIGN KEY (slot_id)
-        REFERENCES slots (slot_id) ON UPDATE RESTRICT ON DELETE CASCADE,
-    CONSTRAINT fk_waitlist_patient FOREIGN KEY (patient_id)
-        REFERENCES patients (user_id) ON UPDATE RESTRICT ON DELETE CASCADE,
-    CONSTRAINT chk_waitlist_status CHECK (status IN ('WAITING','OFFERED','PROMOTED','EXPIRED','LEFT','CLOSED'))
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
--- ============================================================
--- HOLD OFFERS (Milestone 6)
--- One row per offer. An OFFERED row is a live offer: it owns one held seat of the slot
--- (slots.held_count) until it is ACCEPTED, EXPIRED, DECLINED (patient left) or CANCELLED
--- (slot cancelled). Every change happens while the slot row is locked (SELECT ... FOR
--- UPDATE), so the number of live offers of a slot can never exceed its held seats: the
--- same freed seat is never offered to two patients at once.
--- ============================================================
-
-CREATE TABLE IF NOT EXISTS waitlist_offers (
-    offer_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-    slot_id VARCHAR(64) NOT NULL,
-    entry_id BIGINT UNSIGNED NOT NULL,
-    patient_id BIGINT UNSIGNED NOT NULL,
-    status VARCHAR(10) NOT NULL DEFAULT 'OFFERED',
-    offered_at DATETIME(6) NOT NULL,
-    expires_at DATETIME(6) NOT NULL,
-    resolved_at DATETIME(6) NULL,
-    appointment_id BIGINT UNSIGNED NULL,
-    PRIMARY KEY (offer_id),
-    UNIQUE KEY uq_offer_entry (entry_id),
-    KEY idx_offers_expiry (status, expires_at),
-    KEY idx_offers_slot (slot_id, status),
-    KEY idx_offers_patient (patient_id, status),
-    CONSTRAINT fk_offer_slot FOREIGN KEY (slot_id)
-        REFERENCES slots (slot_id) ON UPDATE RESTRICT ON DELETE CASCADE,
-    CONSTRAINT fk_offer_entry FOREIGN KEY (entry_id)
-        REFERENCES waitlist_entries (entry_id) ON UPDATE RESTRICT ON DELETE CASCADE,
-    CONSTRAINT chk_offer_status CHECK (status IN ('OFFERED','ACCEPTED','EXPIRED','DECLINED','CANCELLED','FAILED'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 
@@ -612,10 +545,10 @@ CREATE TABLE IF NOT EXISTS waitlist_offers (
 -- Patient logins: patient1@gmail.com ... patient6@gmail.com (ids 201-206)
 -- All statements are INSERT IGNORE with fixed ids, so re-running this file never
 -- duplicates rows.
--- No slots and no appointments are stored here. Slots are created in the RDS `slots`
--- table by the slot materializer from availability_patterns (the deploy pipeline runs it
--- once, then it runs daily) for the next 30 days. Appointments are created by booking
--- and live in DynamoDB.
+-- No slots and no appointments are stored here. Slots are created in the DynamoDB
+-- slot-state table by the slot materializer from availability_patterns (the deploy pipeline
+-- runs it once, then it runs daily) for the next 30 days. Appointments are created by
+-- booking in the RDS appointments table.
 -- Remove this whole section for a production database.
 -- ============================================================
 

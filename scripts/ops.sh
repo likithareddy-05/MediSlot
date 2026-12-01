@@ -5,7 +5,7 @@
 #   scripts/ops.sh stack-errors STACK     print why a stack deployment failed (used by the pipeline)
 #   scripts/ops.sh clear-failed-create STACK  remove a stack left in ROLLBACK_COMPLETE (used by the pipeline)
 #   scripts/ops.sh drift-check            detect drift on every stack; prints IN_SYNC / DRIFTED
-#   scripts/ops.sh dr-drill               restore RDS (point in time) and the appointments table
+#   scripts/ops.sh dr-drill               restore RDS (point in time, incl. appointments) and the slot-state table
 #                                         (DynamoDB PITR) into temporary copies, measure the restore
 #                                         times, verify the copies, delete them
 #   scripts/ops.sh teardown CONFIRMATION  delete every stack (newest first), emptying the buckets;
@@ -67,7 +67,7 @@ drift_check() {
 
 dr_drill() {
   local source_db="medislot-${ENV}-mysql" drill_db="medislot-${ENV}-dr-drill"
-  local table="medislot-${ENV}-appointments" drill_table="medislot-${ENV}-appointments-dr-drill"
+  local table="medislot-${ENV}-slot-state" drill_table="medislot-${ENV}-slot-state-dr-drill"
   local subnet_group sg started finished rds_seconds ddb_seconds source_count restored_count
 
   echo "== RDS point-in-time restore of ${source_db} =="

@@ -101,7 +101,8 @@ Resources:
                     - TableName:
                         Fn::ImportValue:
                           !Sub medislot-${EnvironmentName}-RefreshTokensTableName
-              - Sid: ManageAppointments
+              # Slots (seat counter), waitlists and hold offers live in DynamoDB; appointments are RDS rows.
+              - Sid: ManageSlotsWaitlistsAndOffers
                 Effect: Allow
                 Action:
                   - dynamodb:PutItem
@@ -114,19 +115,40 @@ Resources:
                     - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}
                     - TableName:
                         Fn::ImportValue:
-                          !Sub medislot-${EnvironmentName}-AppointmentsTableName
+                          !Sub medislot-${EnvironmentName}-SlotStateTableName
                   - !Sub
                     - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}/index/*
                     - TableName:
                         Fn::ImportValue:
-                          !Sub medislot-${EnvironmentName}-AppointmentsTableName
-              - Sid: ManageBookingIdempotency
+                          !Sub medislot-${EnvironmentName}-SlotStateTableName
+                  - !Sub
+                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}
+                    - TableName:
+                        Fn::ImportValue:
+                          !Sub medislot-${EnvironmentName}-WaitlistsTableName
+                  - !Sub
+                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}/index/*
+                    - TableName:
+                        Fn::ImportValue:
+                          !Sub medislot-${EnvironmentName}-WaitlistsTableName
+                  - !Sub
+                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}
+                    - TableName:
+                        Fn::ImportValue:
+                          !Sub medislot-${EnvironmentName}-OffersTableName
+                  - !Sub
+                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}/index/*
+                    - TableName:
+                        Fn::ImportValue:
+                          !Sub medislot-${EnvironmentName}-OffersTableName
+              - Sid: ManageIdempotencyRecords
                 Effect: Allow
                 Action:
                   - dynamodb:GetItem
                   - dynamodb:PutItem
                   - dynamodb:UpdateItem
                   - dynamodb:DeleteItem
+                  - dynamodb:Query
                 Resource:
                   - !Sub
                     - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}
@@ -479,7 +501,7 @@ Resources:
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Sub medislot-${EnvironmentName}-workflow-db-lambda-role
-      Description: Reschedule saga, waitlist workers and no-show sweeper (RDS, appointments table, events)
+      Description: Reschedule saga, waitlist workers and no-show sweeper (RDS, slot-state, waitlists, offers, events)
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -512,7 +534,9 @@ Resources:
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/medislot/${EnvironmentName}/booking/*
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/medislot/${EnvironmentName}/waitlist/*
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/medislot/${EnvironmentName}/reschedule/*
-              - Sid: ManageAppointments
+              # Slot-state, waitlists, offers and reschedule records. Scan is used only by the offer
+              # expiry sweeper (waitlists and offers hold live lines only).
+              - Sid: ManageSlotsWaitlistsOffersAndIdempotency
                 Effect: Allow
                 Action:
                   - dynamodb:GetItem
@@ -520,15 +544,48 @@ Resources:
                   - dynamodb:UpdateItem
                   - dynamodb:DeleteItem
                   - dynamodb:Query
+                  - dynamodb:Scan
                 Resource:
                   - !Sub
-                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${Table}
-                    - Table:
-                        Fn::ImportValue: !Sub medislot-${EnvironmentName}-AppointmentsTableName
+                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}
+                    - TableName:
+                        Fn::ImportValue:
+                          !Sub medislot-${EnvironmentName}-SlotStateTableName
                   - !Sub
-                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${Table}/index/*
-                    - Table:
-                        Fn::ImportValue: !Sub medislot-${EnvironmentName}-AppointmentsTableName
+                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}/index/*
+                    - TableName:
+                        Fn::ImportValue:
+                          !Sub medislot-${EnvironmentName}-SlotStateTableName
+                  - !Sub
+                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}
+                    - TableName:
+                        Fn::ImportValue:
+                          !Sub medislot-${EnvironmentName}-WaitlistsTableName
+                  - !Sub
+                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}/index/*
+                    - TableName:
+                        Fn::ImportValue:
+                          !Sub medislot-${EnvironmentName}-WaitlistsTableName
+                  - !Sub
+                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}
+                    - TableName:
+                        Fn::ImportValue:
+                          !Sub medislot-${EnvironmentName}-OffersTableName
+                  - !Sub
+                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}/index/*
+                    - TableName:
+                        Fn::ImportValue:
+                          !Sub medislot-${EnvironmentName}-OffersTableName
+                  - !Sub
+                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}
+                    - TableName:
+                        Fn::ImportValue:
+                          !Sub medislot-${EnvironmentName}-IdempotencyTableName
+                  - !Sub
+                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}/index/*
+                    - TableName:
+                        Fn::ImportValue:
+                          !Sub medislot-${EnvironmentName}-IdempotencyTableName
               - Sid: PublishDomainEvents
                 Effect: Allow
                 Action:
@@ -554,7 +611,7 @@ Resources:
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Sub medislot-${EnvironmentName}-notification-lambda-role
-      Description: Notification consumer and reminder dispatcher (dispatch log, SNS topic, notification queue)
+      Description: Notification consumer and reminder dispatcher (notification log, RDS appointments, SNS topic, notification queue)
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -564,43 +621,57 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
         - !Sub arn:${AWS::Partition}:iam::aws:policy/AWSXRayDaemonWriteAccess
       Policies:
         - PolicyName: MediSlotNotificationAccess
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - Sid: DispatchLog
+              - Sid: NotificationLog
                 Effect: Allow
                 Action:
                   - dynamodb:GetItem
                   - dynamodb:PutItem
                   - dynamodb:UpdateItem
                   - dynamodb:DeleteItem
-                Resource:
-                  - !Sub
-                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${Table}
-                    - Table:
-                        Fn::ImportValue: !Sub medislot-${EnvironmentName}-NotificationDispatchLogTableName
-              - Sid: ReadAppointmentsByStatus
-                Effect: Allow
-                Action:
                   - dynamodb:Query
                 Resource:
                   - !Sub
-                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${Table}/index/StatusStartIndex
-                    - Table:
-                        Fn::ImportValue: !Sub medislot-${EnvironmentName}-AppointmentsTableName
-              # The e-mails show the doctor, consultation and fee stored on the appointment.
-              - Sid: ReadOneAppointment
+                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}
+                    - TableName:
+                        Fn::ImportValue:
+                          !Sub medislot-${EnvironmentName}-NotificationLogTableName
+                  - !Sub
+                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}/index/*
+                    - TableName:
+                        Fn::ImportValue:
+                          !Sub medislot-${EnvironmentName}-NotificationLogTableName
+              # The e-mails show the consultation, fee and time zone of the appointment's slot.
+              - Sid: ReadSlotState
                 Effect: Allow
                 Action:
                   - dynamodb:GetItem
                 Resource:
                   - !Sub
-                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${Table}
-                    - Table:
-                        Fn::ImportValue: !Sub medislot-${EnvironmentName}-AppointmentsTableName
+                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}
+                    - TableName:
+                        Fn::ImportValue:
+                          !Sub medislot-${EnvironmentName}-SlotStateTableName
+              # Appointments (reminders and e-mail details) are read from RDS.
+              - Sid: ReadDatabaseSecret
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - Fn::ImportValue: !Sub medislot-${EnvironmentName}-DatabaseSecretArn
+              - Sid: ReadDatabaseConfiguration
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/medislot/${EnvironmentName}/database/*
               - Sid: PublishNotifications
                 Effect: Allow
                 Action:

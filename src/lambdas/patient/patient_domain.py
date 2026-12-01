@@ -12,7 +12,7 @@ Routes
   /doctors/{doctorId}/slots          GET   slot availability      signed-in PATIENT or DOCTOR
 
 (The doctor's own /doctors/me/... routes belong to the doctor-domain Lambda.)
-Booking, cancellation, waitlists and refunds arrive in the next milestone.
+Booking, cancellation and waitlists are handled by booking_domain.py and waitlist_domain.py.
 """
 import json
 import logging
@@ -26,15 +26,12 @@ import pymysql
 from boto3.dynamodb.conditions import Key
 from botocore.config import Config
 
-import appointment_store
-import events  # noqa: F401  (enables X-Ray tracing of AWS SDK and MySQL calls)
-import slot_store
-from common import db_connect, json_body, log_event, logger, response
+import medislot_shared as shared  # also enables X-Ray tracing of AWS SDK and MySQL calls
+from medislot_shared import db_connect, json_body, log_event, logger, response
 
 ddb = boto3.resource("dynamodb")
 s3 = boto3.client("s3", config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}))
 
-APPOINTMENTS_TABLE_NAME = os.environ["APPOINTMENTS_TABLE_NAME"]
 ASSETS_BUCKET = os.environ["ASSETS_BUCKET"]
 REFRESH_TOKENS_TABLE = os.environ.get("REFRESH_TOKENS_TABLE", "")
 
@@ -179,11 +176,10 @@ def _delete_account(conn, cursor, patient_id):
 
     - Upcoming booked appointments block deletion (cancel them first).
     - With no appointment history the profile and account rows are removed.
-    - With history (the doctor's records and refunds refer to it) the personal data is
+    - With history (the doctor's appointment records refer to it) the personal data is
       scrubbed and the account is deactivated instead, so history stays consistent.
     """
-    has_upcoming, has_history = appointment_store.has_upcoming_or_history(
-        ddb.Table(APPOINTMENTS_TABLE_NAME), patient_id)
+    has_upcoming, has_history = shared.has_upcoming_or_history(cursor, patient_id)
     if has_upcoming:
         return response(409, {"message": "You have upcoming appointments. Cancel them before deleting your account."})
     if has_history:
@@ -435,8 +431,8 @@ def _doctor_slots(cursor, doctor_id, query):
 
     # The same function the doctor's schedule uses; the PATIENT viewer only returns bookable slots.
     slots = []
-    for item in slot_store.get_slots(cursor, doctor_id, first_day, last_day, slot_store.VIEWER_PATIENT,
-                                     consultation_type_id=type_filter):
+    for item in shared.get_slots(doctor_id, first_day, last_day, shared.VIEWER_PATIENT,
+                                 consultation_type_id=type_filter):
         slots.append({
             "slot_id": item["slot_id"],
             "slot_date": item["slot_date"],

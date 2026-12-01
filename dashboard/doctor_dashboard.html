@@ -239,7 +239,7 @@ function addDays(iso,n){const d=new Date(iso+'T00:00:00Z');d.setUTCDate(d.getUTC
 function mondayOf(iso){const d=new Date(iso+'T00:00:00Z');d.setUTCDate(d.getUTCDate()-((d.getUTCDay()+6)%7));return d.toISOString().slice(0,10)}
 function fmtDay(iso,opts){return new Date(iso+'T00:00:00Z').toLocaleDateString([],{timeZone:'UTC',...opts})}
 const DAY_NOTE={BLACKOUT:'Blackout day',NO_AVAILABILITY:'No weekly availability set',NOT_MATERIALISED:'Slots not generated yet',NO_SLOTS:'No slots',PAST:'Past date'};
-const STATUS_LABEL={CONFIRMED:'Confirmed',COMPLETED:'Completed',NO_SHOW:'No-show',CANCELLED_BY_PATIENT:'Cancelled by patient',CANCELLED_BY_DOCTOR:'Cancelled by you'};
+const STATUS_LABEL={CONFIRMED:'Confirmed',RESCHEDULING:'Rescheduling',COMPLETED:'Completed',NO_SHOW:'No-show',CANCELLED_BY_PATIENT:'Cancelled by patient',CANCELLED_BY_DOCTOR:'Cancelled by you'};
 /* Status dropdown of every appointment: Confirmed / Completed / No-show / Cancelled.
    Options that make no sense yet are disabled (Completed and No-show before the start, Cancel after the end).
    A cancelled appointment is shown as a locked dropdown: its refund was already issued. */
@@ -263,8 +263,7 @@ function slotCard(slot,appointments,tz){
  const bookedNow=booked.filter(a=>a.status==='CONFIRMED').length;
  const cancelled=slot.status==='CANCELLED';
  const over=end<=new Date();
- const held=Number(slot.held_count||0);
- const full=!cancelled&&Number(slot.booked_count||0)+held>=Number(slot.capacity||0)&&Number(slot.capacity||0)>0;
+ const full=!cancelled&&Number(slot.booked_count||0)>=Number(slot.capacity||0)&&Number(slot.capacity||0)>0;
  let badge=cancelled?'CANCELLED':full?'FULL':slot.status,good=slot.status==='AVAILABLE'&&!full;
  if(over&&!cancelled&&booked.length){
   if(booked.some(a=>a.status==='CONFIRMED')){badge='AWAITING OUTCOME';good=false}

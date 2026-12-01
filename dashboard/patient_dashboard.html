@@ -385,7 +385,7 @@ async function bookSlot(slotId,btn){
 document.addEventListener('click',e=>{const b=e.target.closest('[data-book]');if(b)bookSlot(b.dataset.book,b)});
 
 /* ---------- appointments ---------- */
-const STATUS_LABEL={CONFIRMED:'Confirmed',COMPLETED:'Completed',NO_SHOW:'No-show',CANCELLED_BY_PATIENT:'Cancelled by you',CANCELLED_BY_DOCTOR:'Cancelled by doctor'};
+const STATUS_LABEL={CONFIRMED:'Confirmed',RESCHEDULING:'Rescheduling',COMPLETED:'Completed',NO_SHOW:'No-show',CANCELLED_BY_PATIENT:'Cancelled by you',CANCELLED_BY_DOCTOR:'Cancelled by doctor'};
 async function loadAppointments(){
   const f=$('#apptFilter').value,params=new URLSearchParams({page_size:50});
   if(f==='upcoming')params.set('upcoming','true');else if(f)params.set('status',f);

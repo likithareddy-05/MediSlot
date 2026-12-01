@@ -1,11 +1,7 @@
-"""Milestone 6: waitlist, hold offers, exclusivity, acceptance and the expiry sweeper.
+"""Waitlists and hold offers (DynamoDB waitlists / offers tables, seat counter in slot-state).
 
-Mandatory Test 4: one freed seat, three waitlisted patients. At every moment at most ONE live
-offer exists for the seat; while it is held nobody else can book it; when the offer expires the
-seat passes to the next patient in line; acceptance turns it into a CONFIRMED appointment.
-
-The fake database checks the invariant "live offers <= held seats" after every single write and
-records the highest number of live offers the slot ever had (FakeRds.max_live_offers).
+Invariant checked throughout: every live offer owns exactly one counted seat, so a slot never has
+more booked seats + live offers than its capacity, and one freed seat is never offered twice.
 """
 import json
 import threading
@@ -13,265 +9,203 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from fakes_workflows import Milestone6Harness, wd  # noqa: I001 (sets up paths and stubs)
-from fakes_booking import slot_row
-import waitlist_store as wl
-
-NOW = datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None)
-SLOT = "7#1#FULL"
-OTHER_SLOTS = [f"7#1#S{i}" for i in range(6)]
+from fakes_workflows import Harness, make_event, shared, wd
 
 
-def sqs_batch(*details):
-    return {"Records": [{"messageId": f"m{i}", "body": json.dumps({"detail-type": "SlotSeatFreed", "detail": d})}
-                        for i, d in enumerate(details)]}
-
-
-class WaitlistHarness(Milestone6Harness):
-    slots = [slot_row(SLOT, capacity=1, ctype=1, start=NOW + timedelta(hours=48))] + \
-            [slot_row(s, capacity=1, ctype=1, booked=1, start=NOW + timedelta(hours=50 + i)) for i, s in enumerate(OTHER_SLOTS)]
+class WaitlistHarness(Harness):
+    config = {"hold": "15", "maxwl": "5"}
 
     def setUp(self):
         super().setUp()
-        status, body = self.book(1, SLOT)
-        self.assertEqual(status, 201, body)
-        self.booked_id = body["appointment"]["appointment_id"]
-        self.clock = NOW
-        p = mock.patch.object(wd, "_utcnow", lambda: self.clock)
-        p.start()
-        self.addCleanup(p.stop)
+        self.slot_id = self.add_slot(capacity=1)
+        self.assertEqual(self.book(201, self.slot_id)[0], 201)   # the slot is now full
+        self.holder = self.appointments(patient=201)[0]["appointment_id"]
 
-    def join(self, patient, slot=SLOT):
-        return self.call("POST", f"/slots/{slot.replace('#', '%23')}/waitlist", patient)
+    def join(self, patient, slot_id=None):
+        return self.call("POST", f"/slots/{slot_id or self.slot_id}/waitlist", patient)
 
-    def leave(self, patient, slot=SLOT):
-        return self.call("DELETE", f"/slots/{slot.replace('#', '%23')}/waitlist", patient)
-
-    def accept(self, patient, offer_id):
-        return self.call("POST", f"/waitlist-offers/{offer_id}/accept", patient)
-
-    def live_offers(self, slot=SLOT):
-        return [o for o in self.rds.offers.values() if o["slot_id"] == slot and o["status"] == "OFFERED"]
+    def leave(self, patient, slot_id=None):
+        return self.call("DELETE", f"/slots/{slot_id or self.slot_id}/waitlist", patient)
 
     def free_the_seat(self):
-        """Patient 1 cancels; the SlotSeatFreed event is delivered to the waitlist worker."""
-        status, body = self.call("DELETE", f"/appointments/{self.booked_id}", 1)
-        self.assertEqual(status, 200, body)
-        freed = self.events_of("SlotSeatFreed")
-        self.assertEqual(len(freed), 1)
-        return freed[0]
+        """The holder cancels; the SlotSeatFreed event goes through SQS to the waitlist worker."""
+        self.assertEqual(self.call("POST", f"/appointments/{self.holder}/cancel", 201, {})[0], 200)
+        event = {"detail-type": "SlotSeatFreed", "detail": self.events_of("SlotSeatFreed")[-1]}
+        result = wd.seat_freed_handler({"Records": [{"messageId": "m1", "body": json.dumps(event)}]}, None)
+        self.assertEqual(result["batchItemFailures"], [])
+
+    def live(self):
+        return self.offers(self.slot_id, "OFFERED")
+
+    def assert_seats_consistent(self):
+        slot = self.slot(self.slot_id)
+        confirmed = len(self.appointments(status="CONFIRMED"))
+        self.assertEqual(slot["booked_count"], confirmed + len(self.live()))
+        self.assertLessEqual(slot["booked_count"], slot["capacity"])
 
 
-class MandatoryTest4ExclusivityTests(WaitlistHarness):
-    """Mandatory Test 4: one freed seat, three waitlisted patients, only one live offer at any moment."""
+class JoinAndLeaveTests(WaitlistHarness):
+    def test_join_a_full_slot(self):
+        status, body = self.join(202)
+        self.assertEqual(status, 201, body)
+        self.assertEqual((body["status"], body["position"]), ("WAITING", 1))
+        self.assertEqual(self.join(203)[1]["position"], 2)
+        entry = self.entries(self.slot_id)[0]
+        self.assertEqual(entry["queue_slot"], f"{self.slot_id}#WAITING")  # in the sparse WaitingQueueIndex
+        self.assertEqual(self.events_of("WaitlistJoined")[0]["position"], 1)
 
-    def test_one_freed_seat_three_waiting_patients_one_live_offer_at_a_time(self):
-        for patient in (2, 3, 4):
-            self.assertEqual(self.join(patient)[0], 201)
+    def test_joining_twice_returns_the_same_entry(self):
+        first = self.join(202)[1]
+        status, body = self.join(202)
+        self.assertEqual((status, body["entry_id"]), (200, first["entry_id"]))
+        self.assertEqual(len(self.entries()), 1)
 
-        freed = self.free_the_seat()
-        # The released seat went straight to the waitlist: it is held, not free.
-        self.assertEqual((self.slot(SLOT)["booked_count"], self.slot(SLOT)["held_count"]), (0, 1))
+    def test_join_rules(self):
+        free = self.add_slot(capacity=2, hours_ahead=100)
+        self.assertEqual(self.join(202, free)[1]["code"], "SLOT_NOT_FULL")
+        self.assertEqual(self.join(201)[1]["code"], "ALREADY_BOOKED")
+        self.assertEqual(self.join(202, "102#4#20991231T000000Z")[1]["code"], "SLOT_NOT_FOUND")
 
-        # SQS may deliver the same event more than once: still exactly one offer.
-        self.assertEqual(wd.seat_freed_handler(sqs_batch(freed, freed), None), {"batchItemFailures": []})
-        offers = self.live_offers()
-        self.assertEqual([o["patient_id"] for o in offers], [2], "first in line gets the only offer")
+    def test_at_most_five_waitlists(self):
+        for i in range(5):
+            slot_id = self.add_slot(capacity=1, hours_ahead=100 + i * 24, doctor_id=101, ctype=2, fee="1200.00")
+            self.book(203 + (i % 2), slot_id)
+            self.assertEqual(self.join(202, slot_id)[0], 201)
+        status, body = self.join(202)
+        self.assertEqual((status, body["code"]), (409, "WAITLIST_LIMIT_REACHED"))
 
-        # While the seat is held it is invisible to normal booking.
-        status, body = self.book(5, SLOT)
+    def test_leave(self):
+        self.join(202)
+        status, _ = self.leave(202)
+        self.assertEqual(status, 200)
+        entry = self.entries()[0]
+        self.assertEqual(entry["status"], "LEFT")
+        self.assertNotIn("queue_slot", entry)
+        self.assertEqual(self.leave(202)[1]["code"], "NOT_ON_WAITLIST")
+
+    def test_list_my_waitlists(self):
+        self.join(202)
+        status, body = self.call("GET", "/patients/me/waitlists", 202)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["waitlists"]), 1)
+        listed = body["waitlists"][0]
+        self.assertEqual((listed["slot_id"], listed["position"], listed["doctor_name"]), (self.slot_id, 1, "Rohit Sharma"))
+        self.assertIsNone(listed["offer"])
+
+
+class OfferTests(WaitlistHarness):
+    def test_freed_seat_is_offered_to_the_first_in_line(self):
+        self.join(202)
+        self.join(203)
+        self.free_the_seat()
+        live = self.live()
+        self.assertEqual(len(live), 1)
+        self.assertEqual(live[0]["patient_id"], "202")
+        self.assertEqual(self.slot(self.slot_id)["booked_count"], 1)   # the seat stays held for the offer
+        self.assertEqual([e["status"] for e in self.entries()], ["OFFERED", "WAITING"])
+        self.assertEqual(self.events_of("WaitlistOfferIssued")[0]["patient_id"], 202)
+        self.assert_seats_consistent()
+
+    def test_held_seat_cannot_be_booked_by_anybody_else(self):
+        self.join(202)
+        self.free_the_seat()
+        status, body = self.book(204, self.slot_id)
         self.assertEqual((status, body["code"]), (409, "SLOT_FULL"))
 
-        # The offer expires; the sweeper (run twice) passes the seat to patient 3, never to two people.
-        self.clock = NOW + timedelta(minutes=16)
-        wd.sweep()
-        wd.sweep()
-        self.assertEqual([o["patient_id"] for o in self.live_offers()], [3])
-        self.assertEqual(self.accept(2, offers[0]["offer_id"])[1]["code"], "OFFER_NOT_LIVE")
-
-        status, body = self.accept(3, self.live_offers()[0]["offer_id"])
+    def test_accepting_creates_the_appointment(self):
+        self.join(202)
+        self.free_the_seat()
+        offer_id = self.live()[0]["offer_id"]
+        status, body = self.call("POST", f"/waitlist-offers/{offer_id}/accept", 202)
         self.assertEqual(status, 201, body)
         self.assertEqual(body["appointment"]["status"], "CONFIRMED")
-        self.assertEqual(self.live_offers(), [])
-        self.assertEqual((self.slot(SLOT)["booked_count"], self.slot(SLOT)["held_count"]), (1, 0))
-        self.assertEqual([i["patient_id"] for i in self.appointments(status="CONFIRMED")], ["3"])
-        self.assertEqual(sorted((e["patient_id"], e["status"]) for e in self.rds.entries.values()),
-                         [(2, "EXPIRED"), (3, "PROMOTED"), (4, "WAITING")])
+        self.assertEqual(len(self.appointments(patient=202, status="CONFIRMED")), 1)
+        self.assertEqual(self.offers(self.slot_id)[0]["status"], "ACCEPTED")
+        self.assertEqual(self.entries()[0]["status"], "PROMOTED")
+        self.assertEqual(self.slot(self.slot_id)["booked_count"], 1)
+        self.assertEqual(self.events_of("AppointmentBooked")[-1]["booked_via"], "WAITLIST_OFFER")
+        again = self.call("POST", f"/waitlist-offers/{offer_id}/accept", 202)
+        self.assertEqual(again[0], 200)
+        self.assertEqual(len(self.appointments(patient=202)), 1)
+        self.assert_seats_consistent()
 
-        self.assertEqual(self.rds.max_live_offers[SLOT], 1, "never two live offers for the one freed seat")
-        self.assertEqual(self.rds.invariant_violations, [])
-        self.assertEqual((self.metric_total("OffersExpired"), self.metric_total("WaitlistPromotions")), (1, 1))
-        self.assertEqual([e["patient_id"] for e in self.events_of("WaitlistOfferIssued")], [2, 3])
-        self.assertEqual([e["patient_id"] for e in self.events_of("WaitlistOfferExpired")], [2])
+    def test_only_the_offered_patient_can_accept(self):
+        self.join(202)
+        self.free_the_seat()
+        offer_id = self.live()[0]["offer_id"]
+        status, body = self.call("POST", f"/waitlist-offers/{offer_id}/accept", 203)
+        self.assertEqual((status, body["code"]), (404, "OFFER_NOT_FOUND"))
 
-    def test_concurrent_deliveries_and_sweeps_never_create_a_second_live_offer(self):
-        for patient in (2, 3, 4):
+    def test_expired_offer_passes_the_seat_to_the_next_patient(self):
+        self.join(202)
+        self.join(203)
+        self.free_the_seat()
+        later = datetime.now(timezone.utc) + timedelta(minutes=16)
+        summary = wd.sweep(later)
+        self.assertEqual(summary["offers_expired"], 1)
+        live = self.live()
+        self.assertEqual([o["patient_id"] for o in live], ["203"])
+        self.assertEqual([e["status"] for e in self.entries()], ["EXPIRED", "OFFERED"])
+        self.assertEqual(self.slot(self.slot_id)["booked_count"], 1)
+        self.assertEqual(self.events_of("WaitlistOfferExpired")[0]["patient_id"], 202)
+        with mock.patch.object(wd, "_utcnow", lambda: later):
+            status, body = self.call("POST", f"/waitlist-offers/{self.offers(self.slot_id, 'EXPIRED')[0]['offer_id']}/accept", 202)
+        self.assertEqual((status, body["code"]), (409, "OFFER_NOT_LIVE"))
+
+    def test_expired_offer_with_nobody_left_frees_the_seat(self):
+        self.join(202)
+        self.free_the_seat()
+        wd.sweep(datetime.now(timezone.utc) + timedelta(minutes=16))
+        self.assertEqual(self.slot(self.slot_id)["booked_count"], 0)
+        self.assertEqual(self.book(204, self.slot_id)[0], 201)
+
+    def test_leaving_with_a_live_offer_declines_it_and_passes_the_seat_on(self):
+        self.join(202)
+        self.join(203)
+        self.free_the_seat()
+        status, body = self.leave(202)
+        self.assertIn("declined", body["message"])
+        self.assertEqual(self.offers(self.slot_id, "DECLINED")[0]["patient_id"], "202")
+        self.assertEqual([o["patient_id"] for o in self.live()], ["203"])
+        self.assert_seats_consistent()
+
+    def test_concurrent_workers_never_offer_one_seat_twice(self):
+        for patient in (202, 203, 204):
             self.join(patient)
-        freed = self.free_the_seat()
-        self.clock = NOW + timedelta(minutes=1)
-        workers = [threading.Thread(target=wd.seat_freed_handler, args=(sqs_batch(freed), None)) for _ in range(6)]
-        workers += [threading.Thread(target=wd.sweep) for _ in range(6)]
-        for w in workers:
-            w.start()
-        for w in workers:
-            w.join()
-        self.assertEqual(len(self.live_offers()), 1)
-
-        self.clock = NOW + timedelta(minutes=17)  # expire and pass on, again from many threads at once
-        workers = [threading.Thread(target=wd.sweep) for _ in range(8)]
-        for w in workers:
-            w.start()
-        for w in workers:
-            w.join()
-
-        self.assertEqual([o["patient_id"] for o in self.live_offers()], [3])
-        self.assertEqual(self.rds.max_live_offers[SLOT], 1)
-        self.assertEqual(self.rds.invariant_violations, [])
-        self.assertEqual(self.metric_total("OffersExpired"), 1)
-
-    def test_parallel_accepts_of_the_one_offer_create_one_appointment(self):
-        self.join(2)
-        wd.seat_freed_handler(sqs_batch(self.free_the_seat()), None)
-        offer_id = self.live_offers()[0]["offer_id"]
-        results = []
-        threads = [threading.Thread(target=lambda: results.append(self.accept(2, offer_id)[0])) for _ in range(5)]
+        self.call("POST", f"/appointments/{self.holder}/cancel", 201, {})
+        threads = [threading.Thread(target=wd.promote_slot, args=(self.slot_id,)) for _ in range(5)]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
-        self.assertEqual(sorted(results), [200, 200, 200, 200, 201])
-        self.assertEqual(len(self.appointments(patient=2)), 1)
-        self.assertEqual((self.slot(SLOT)["booked_count"], self.slot(SLOT)["held_count"]), (1, 0))
+        self.assertEqual(len(self.live()), 1)
+        self.assert_seats_consistent()
 
-
-class WaitlistRuleTests(WaitlistHarness):
-    def test_only_a_full_slot_has_a_waitlist(self):
-        self.call("DELETE", f"/appointments/{self.booked_id}", 1)
-        self.assertEqual(self.join(2)[1]["code"], "SLOT_NOT_FULL")
-
-    def test_joining_twice_is_harmless_and_keeps_the_place_in_line(self):
-        self.assertEqual(self.join(2)[0], 201)
-        self.assertEqual(self.join(3)[1]["position"], 2)
-        status, body = self.join(2)
-        self.assertEqual((status, body["position"]), (200, 1))
-
-    def test_a_patient_with_an_appointment_in_the_slot_cannot_join(self):
-        self.assertEqual(self.join(1)[1]["code"], "ALREADY_BOOKED")
-
-    def test_at_most_five_waitlists(self):
-        for slot in OTHER_SLOTS[:5]:
-            self.assertEqual(self.join(2, slot)[0], 201)
-        status, body = self.join(2, OTHER_SLOTS[5])
-        self.assertEqual((status, body["code"]), (409, "WAITLIST_LIMIT_REACHED"))
-        self.leave(2, OTHER_SLOTS[0])
-        self.assertEqual(self.join(2, OTHER_SLOTS[5])[0], 201, "leaving frees a place")
-
-    def test_waitlist_cap_comes_from_ssm(self):
-        self.settings["maxwl"] = "2"
-        self.join(2, OTHER_SLOTS[0])
-        self.join(2, OTHER_SLOTS[1])
-        self.assertEqual(self.join(2, OTHER_SLOTS[2])[1]["code"], "WAITLIST_LIMIT_REACHED")
-
-    def test_hold_duration_comes_from_ssm(self):
-        self.settings["hold"] = "5"
-        self.join(2)
-        wd.seat_freed_handler(sqs_batch(self.free_the_seat()), None)
-        self.assertEqual(self.live_offers()[0]["expires_at"], NOW + timedelta(minutes=5))
-
-    def test_listing_shows_position_and_pending_offer(self):
-        self.join(2)
-        self.join(3)
-        wd.seat_freed_handler(sqs_batch(self.free_the_seat()), None)
-        mine = self.call("GET", "/patients/me/waitlists", 2)[1]["waitlists"]
-        self.assertEqual((mine[0]["status"], mine[0]["offer"]["offer_id"] > 0), ("OFFERED", True))
-        theirs = self.call("GET", "/patients/me/waitlists", 3)[1]["waitlists"]
-        self.assertEqual((theirs[0]["status"], theirs[0]["position"], theirs[0]["offer"]), ("WAITING", 1, None))
-
-    def test_leaving_with_a_live_offer_passes_it_to_the_next_patient(self):
-        self.join(2)
-        self.join(3)
-        wd.seat_freed_handler(sqs_batch(self.free_the_seat()), None)
-        status, body = self.leave(2)
-        self.assertEqual(status, 200, body)
-        self.assertEqual([o["patient_id"] for o in self.live_offers()], [3])
-        self.assertEqual(self.rds.max_live_offers[SLOT], 1)
-
-    def test_with_nobody_left_in_line_the_seat_returns_to_normal_booking(self):
-        self.join(2)
-        wd.seat_freed_handler(sqs_batch(self.free_the_seat()), None)
-        self.clock = NOW + timedelta(minutes=16)
+    def test_lost_event_is_caught_by_the_sweeper(self):
+        self.join(202)
+        self.call("POST", f"/appointments/{self.holder}/cancel", 201, {})  # SlotSeatFreed never processed
+        self.assertEqual(self.live(), [])
         wd.sweep()
-        self.assertEqual((self.slot(SLOT)["held_count"], self.live_offers()), (0, []))
-        self.assertEqual(self.book(5, SLOT)[0], 201)
+        self.assertEqual([o["patient_id"] for o in self.live()], ["202"])
 
-    def test_nobody_waiting_means_the_freed_seat_is_simply_free(self):
+    def test_doctor_cancelling_the_slot_closes_the_waitlist(self):
+        self.join(202)
+        self.join(203)
         self.free_the_seat()
-        self.assertEqual(self.slot(SLOT)["held_count"], 0)
-        self.assertEqual(self.book(5, SLOT)[0], 201)
+        shared.close_slot(self.slot_id)
+        shared.close_waitlist(self.slot_id, datetime.now(timezone.utc))
+        self.assertEqual(self.live(), [])
+        self.assertEqual({e["status"] for e in self.entries()}, {"CLOSED"})
 
-    def test_the_sweeper_repairs_a_lost_seat_freed_event(self):
-        self.join(2)
-        self.free_the_seat()  # the event is never delivered to the worker
-        self.assertEqual(self.live_offers(), [])
-        wd.sweep()
-        self.assertEqual([o["patient_id"] for o in self.live_offers()], [2])
+    def test_started_slot_closes_its_line(self):
+        self.join(202)
+        start = datetime.fromisoformat(self.slot(self.slot_id)["start_time_utc"].replace("Z", "+00:00"))
+        wd.sweep(start + timedelta(minutes=1))
+        self.assertEqual(self.entries()[0]["status"], "CLOSED")
 
-    def test_an_expired_offer_cannot_be_accepted_even_before_the_sweeper_runs(self):
-        self.join(2)
-        wd.seat_freed_handler(sqs_batch(self.free_the_seat()), None)
-        self.clock = NOW + timedelta(minutes=15, seconds=1)
-        self.assertEqual(self.accept(2, self.live_offers()[0]["offer_id"])[1]["code"], "OFFER_EXPIRED")
-
-    def test_only_the_offered_patient_can_accept(self):
-        self.join(2)
-        wd.seat_freed_handler(sqs_batch(self.free_the_seat()), None)
-        self.assertEqual(self.accept(3, self.live_offers()[0]["offer_id"])[0], 404)
-
-    def test_a_cancelled_slot_closes_its_waitlist_and_offers(self):
-        self.join(2)
-        self.join(3)
-        wd.seat_freed_handler(sqs_batch(self.free_the_seat()), None)
-        conn = self.rds.connect()
-        with conn.cursor() as cur:
-            wl.close_waitlist(cur, SLOT, NOW)
-        conn.commit()
-        self.assertEqual(self.live_offers(), [])
-        self.assertEqual({e["status"] for e in self.rds.entries.values()}, {"CLOSED"})
-        self.assertEqual(self.slot(SLOT)["held_count"], 0)
-
-
-class WaitlistEventAndDoctorViewTests(WaitlistHarness):
-    def doctor_rows(self):
-        import appointment_store as store
-        first, last = (NOW - timedelta(days=1)).strftime("%Y-%m-%dT00:00:00Z"), (NOW + timedelta(days=30)).strftime("%Y-%m-%dT00:00:00Z")
-        return sorted((i["patient_id"], i["slot_id"], i["status"]) for i in store.list_for_doctor(self.appts, 7, first, last))
-
-    def test_joining_publishes_a_confirmation_event_with_the_slot_details(self):
-        self.join(2)
-        joined = self.events_of("WaitlistJoined")
-        self.assertEqual(len(joined), 1)
-        self.assertEqual((joined[0]["patient_id"], joined[0]["position"], joined[0]["slot_id"]), (2, 1, SLOT))
-        self.assertTrue(joined[0].get("consultation_name") and joined[0].get("start_time_utc"))
-
-    def test_offer_event_carries_doctor_and_consultation_for_the_email(self):
-        self.join(2)
-        wd.seat_freed_handler(sqs_batch(self.free_the_seat()), None)
-        offer = self.events_of("WaitlistOfferIssued")[0]
-        for key in ("doctor_name", "consultation_name", "fee", "timezone", "expires_at_utc", "start_time_utc"):
-            self.assertIn(key, offer)
-
-    def test_the_doctor_sees_the_promoted_patient_and_then_the_new_time(self):
-        self.join(2)
-        wd.seat_freed_handler(sqs_batch(self.free_the_seat()), None)
-        status, body = self.accept(2, self.live_offers()[0]["offer_id"])
-        self.assertEqual(status, 201)
-        self.assertEqual(self.doctor_rows(), [("1", SLOT, "CANCELLED_BY_PATIENT"), ("2", SLOT, "CONFIRMED")])
-        # the promoted patient reschedules: the doctor's list follows
-        target = OTHER_SLOTS[0]
-        self.rds.slots[target]["booked_count"] = 0
-        status, moved = self.call("PATCH", f"/appointments/{body['appointment_id']}", 2, {"target_slot_id": target})
-        self.assertEqual(status, 200, moved)
-        self.assertEqual(self.doctor_rows(), [("1", SLOT, "CANCELLED_BY_PATIENT"), ("2", target, "CONFIRMED")])
+    def test_failed_sqs_message_is_reported_for_retry(self):
+        bad = {"Records": [{"messageId": "m9", "body": "not json"}]}
+        self.assertEqual(wd.seat_freed_handler(bad, None)["batchItemFailures"], [{"itemIdentifier": "m9"}])
 
 
 if __name__ == "__main__":

@@ -23,8 +23,6 @@ ADDITIVE_COLUMNS = [
     ("patients", "city", "ADD COLUMN city VARCHAR(100) NULL AFTER address"),
     ("patients", "emergency_contact_name", "ADD COLUMN emergency_contact_name VARCHAR(100) NULL AFTER city"),
     ("patients", "emergency_contact_phone", "ADD COLUMN emergency_contact_phone VARCHAR(16) NULL AFTER emergency_contact_name"),
-    # Milestone 6: seats reserved for the waitlist while a hold offer is live.
-    ("slots", "held_count", "ADD COLUMN held_count SMALLINT UNSIGNED NOT NULL DEFAULT 0 AFTER booked_count"),
 ]
 ADDITIVE_INDEXES = [
     # (table, index, DDL fragment)
@@ -34,30 +32,36 @@ ADDITIVE_INDEXES = [
 ]
 
 
-def retire_rds_appointments(connection, database):
-    """Milestone 5: appointments now live in DynamoDB, not in MySQL.
+# Tables of the previous layout that now live in DynamoDB (slots, waitlists, offers).
+# Listed children first, so foreign keys never block a DROP.
+LEGACY_TABLES = ("waitlist_offers", "waitlist_entries", "slots")
+EXPECTED_TABLES = ("users", "patients", "hospitals", "specializations", "doctors", "consultation_types",
+                   "doctor_consultation_types", "availability_patterns", "doctor_blackouts", "appointments",
+                   "refund_ledger")
 
-    A database created by Milestone 3 or 4 still has an `appointments` table. If it is
-    empty (nothing could be booked before this milestone) it is dropped. If it somehow
-    holds rows it is left alone and a warning is logged, so no data is ever lost; those
-    rows must be copied into the DynamoDB table by hand before the table is removed.
+
+def retire_legacy_tables(connection, database):
+    """Drop the tables of the previous layout when they are empty. Returns what was dropped.
+
+    A legacy table that still holds rows is left alone and a warning is logged, so no data is
+    ever lost; reset the dev database instead (README: Resetting a dev database).
     """
+    dropped = []
     with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT 1 FROM information_schema.tables WHERE table_schema = %s AND table_name = 'appointments'",
-            (database,),
-        )
-        if not cursor.fetchone():
-            return []
-        cursor.execute("SELECT COUNT(*) FROM appointments")
-        rows = cursor.fetchone()[0]
-        if rows:
-            logger.warning("Legacy MySQL appointments table holds %s rows; leaving it in place. "
-                           "Copy them to the DynamoDB appointments table, then drop it.", rows)
-            return []
-        cursor.execute("DROP TABLE appointments")
-        logger.info("Dropped the empty legacy MySQL appointments table (appointments now live in DynamoDB)")
-        return ["appointments table retired"]
+        for name in LEGACY_TABLES:
+            cursor.execute("SELECT 1 FROM information_schema.tables WHERE table_schema = %s AND table_name = %s",
+                           (database, name))
+            if not cursor.fetchone():
+                continue
+            cursor.execute(f"SELECT COUNT(*) FROM {name}")
+            rows = cursor.fetchone()[0]
+            if rows:
+                logger.warning("Legacy table %s holds %s rows; leaving it in place.", name, rows)
+                continue
+            cursor.execute(f"DROP TABLE {name}")
+            logger.info("Dropped the empty legacy table %s", name)
+            dropped.append(f"{name} table retired")
+    return dropped
 
 
 def apply_additive_migrations(connection, database):
@@ -181,6 +185,52 @@ def lambda_handler(event, context):
                     "Drop the MediSlot tables and re-run (README: Resetting a dev database)."
                 )
 
+        # An older refund_ledger (it referred to DynamoDB appointment ids, without a foreign key) is
+        # recreated: it is dropped here when empty, otherwise the reset message below applies.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT COUNT(*) FROM information_schema.table_constraints
+                WHERE table_schema = %s AND table_name = 'refund_ledger'
+                  AND constraint_name = 'fk_refund_appointment'
+                """,
+                (database,),
+            )
+            has_new_fk = cursor.fetchone()[0]
+            cursor.execute(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = %s AND table_name = 'refund_ledger'",
+                (database,),
+            )
+            if cursor.fetchone()[0] and not has_new_fk:
+                cursor.execute("SELECT COUNT(*) FROM refund_ledger")
+                if cursor.fetchone()[0]:
+                    raise RuntimeError(
+                        "refund_ledger still has the older layout and holds rows. "
+                        "Drop the MediSlot tables and re-run (README: Resetting a dev database)."
+                    )
+                cursor.execute("DROP TABLE refund_ledger")
+                logger.info("Dropped the empty older refund_ledger; schema.sql recreates it")
+
+        # An older appointments table (Milestone 3) has a different layout: stop with a clear message.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT
+                  (SELECT COUNT(*) FROM information_schema.tables
+                    WHERE table_schema = %s AND table_name = 'appointments') AS has_table,
+                  (SELECT COUNT(*) FROM information_schema.columns
+                    WHERE table_schema = %s AND table_name = 'appointments'
+                      AND column_name IN ('slot_id', 'outcome', 'scheduled_start_utc')) AS new_columns
+                """,
+                (database, database),
+            )
+            has_table, new_columns = cursor.fetchone()
+            if has_table and new_columns != 3:
+                raise RuntimeError(
+                    "The existing appointments table has an older layout. "
+                    "Drop the MediSlot tables and re-run (README: Resetting a dev database)."
+                )
+
         # An existing doctors table without specialization_id / hospital_id / photo_key
         # would be left untouched by CREATE TABLE IF NOT EXISTS: stop with a clear message.
         with connection.cursor() as cursor:
@@ -208,7 +258,7 @@ def lambda_handler(event, context):
                 cursor.execute(statement)
 
         migrated = apply_additive_migrations(connection, database)
-        migrated += retire_rds_appointments(connection, database)
+        migrated += retire_legacy_tables(connection, database)
         if migrated:
             logger.info("Applied additive migrations: %s", migrated)
 
@@ -218,15 +268,14 @@ def lambda_handler(event, context):
                 SELECT TABLE_NAME
                 FROM information_schema.tables
                 WHERE TABLE_SCHEMA = %s
-                  AND TABLE_NAME IN ('users', 'patients', 'hospitals', 'specializations', 'doctors', 'consultation_types', 'doctor_consultation_types', 'availability_patterns', 'doctor_blackouts', 'slots', 'refund_ledger', 'waitlist_entries', 'waitlist_offers')
+                  AND TABLE_NAME IN ({})
                 ORDER BY TABLE_NAME
-                """,
-                (database,),
+                """.format(",".join(["%s"] * len(EXPECTED_TABLES))),
+                (database, *EXPECTED_TABLES),
             )
             tables = [row[0] for row in cursor.fetchall()]
 
-        expected = {"users", "patients", "hospitals", "specializations", "doctors", "consultation_types", "doctor_consultation_types", "availability_patterns", "doctor_blackouts", "slots", "refund_ledger", "waitlist_entries", "waitlist_offers"}
-        missing = sorted(expected - set(tables))
+        missing = sorted(set(EXPECTED_TABLES) - set(tables))
 
         if missing:
             raise RuntimeError(

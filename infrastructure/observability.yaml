@@ -1023,14 +1023,14 @@ Resources:
            "width": 8,
            "height": 6,
            "properties": {
-            "title": "DynamoDB appointments table",
+            "title": "DynamoDB slot-state table",
             "region": "${AWS::Region}",
             "metrics": [
              [
               "AWS/DynamoDB",
               "ConsumedReadCapacityUnits",
               "TableName",
-              "medislot-${EnvironmentName}-appointments",
+              "medislot-${EnvironmentName}-slot-state",
               {
                "label": "reads"
               }
@@ -1039,7 +1039,7 @@ Resources:
               "AWS/DynamoDB",
               "ConsumedWriteCapacityUnits",
               "TableName",
-              "medislot-${EnvironmentName}-appointments",
+              "medislot-${EnvironmentName}-slot-state",
               {
                "label": "writes"
               }
@@ -1048,7 +1048,7 @@ Resources:
               "AWS/DynamoDB",
               "ThrottledRequests",
               "TableName",
-              "medislot-${EnvironmentName}-appointments",
+              "medislot-${EnvironmentName}-slot-state",
               {
                "label": "throttled"
               }
@@ -1438,12 +1438,12 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub medislot-${EnvironmentName}-dynamodb-throttles
-      AlarmDescription: "Requests to the appointments table were throttled."
+      AlarmDescription: "Requests to the slot-state table (seat counter) were throttled."
       Namespace: AWS/DynamoDB
       MetricName: ThrottledRequests
       Dimensions:
         - Name: TableName
-          Value: !Sub medislot-${EnvironmentName}-appointments
+          Value: !Sub medislot-${EnvironmentName}-slot-state
       Statistic: Sum
       Period: 300
       EvaluationPeriods: 1

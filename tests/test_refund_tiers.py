@@ -13,8 +13,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src" / "lambdas" / "shared"))
+sys.path.insert(0, str(ROOT / "tests"))
 
-import refunds  # noqa: E402
+import aws_stubs  # noqa: E402,F401
+import medislot_shared as refunds  # noqa: E402  (the refund functions live in the shared module)
 
 START = datetime(2026, 12, 1, 10, 0, 0)
 POLICY = refunds.parse_policy(refunds.DEFAULT_POLICY)

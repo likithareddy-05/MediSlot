@@ -1,10 +1,11 @@
 """Daily rolling 30-day doctor slot materialiser (scheduled Lambda).
 
-Slots live in RDS (the `slots` table). The generation logic is shared with the
-doctor-domain Lambda in shared/slot_generation.py, so there is one implementation.
+Slots live in the DynamoDB slot-state table; availability patterns are read from RDS. The
+generation logic is shared with the doctor-domain Lambda (medislot_shared.materialize_doctor_slots),
+so there is one implementation.
 
 Safe to re-run:
-- Deterministic slot IDs and INSERT ... ON DUPLICATE KEY (an existing slot is never touched)
+- Deterministic slot IDs written with attribute_not_exists (an existing slot is never touched)
 - Booking counters of existing slots are never changed
 - Nothing is created for dates before today (the doctor's local date)
 """
@@ -20,7 +21,8 @@ from zoneinfo import ZoneInfo
 import boto3
 import pymysql
 
-from slot_generation import materialize_doctor_slots
+import medislot_shared as shared
+from medislot_shared import materialize_doctor_slots
 
 log = logging.getLogger()
 log.setLevel(logging.INFO)
@@ -111,10 +113,7 @@ def handler(event, context):
     doctor_id = None
     try:
         with conn.cursor() as cur:
-            cur.execute("""SELECT d.user_id AS doctor_id, COALESCE((SELECT a.timezone_name
-                FROM availability_patterns a WHERE a.doctor_id=d.user_id AND a.is_active=1
-                ORDER BY a.availability_pattern_id LIMIT 1), 'UTC') AS timezone_name FROM doctors d""")
-            doctors = cur.fetchall()
+            doctors = shared.doctors_with_timezones(cur)
         for doctor in doctors:
             doctor_id = doctor["doctor_id"]
             # The window starts at the doctor's local today unless a later start was asked for.

@@ -1,38 +1,41 @@
-"""In-memory stand-ins for DynamoDB and MySQL used by the booking engine tests.
+"""In-memory stand-ins for DynamoDB and RDS MySQL used by the tests. Nothing touches AWS.
 
-FakeTable is a thread-safe DynamoDB table that really evaluates the condition and update
-expressions the Lambdas send (attribute_exists / attribute_not_exists, =, <, >, AND, OR,
-parentheses, SET with if_not_exists, ADD) and answers index queries (GSIs) the way DynamoDB
-does: only items that have the index key attributes appear, ordered by the range key. One lock
-makes every call atomic, the guarantee DynamoDB gives for a single-item write.
+FakeTable is a thread-safe DynamoDB table (hash key + optional range key, global secondary
+indexes) that really evaluates the condition, key-condition, filter and update expressions the
+Lambdas send: attribute_exists / attribute_not_exists, = <> < <= > >=, BETWEEN, AND, OR,
+parentheses, attribute-to-attribute comparisons (booked_count < capacity), SET with + / -,
+if_not_exists, REMOVE and ADD. One lock makes every call atomic, which is the guarantee
+DynamoDB gives for a single-item write. Index queries only return items that have the index's
+key attributes (sparse indexes), ordered by the range key.
 
-FakeRds is a small MySQL stand-in with the `slots` table, patients, doctor fees, the refund
-ledger and (Milestone 6) the waitlist tables. It answers exactly the statements the Lambdas run.
-The seat claim runs the same rule as the real UPDATE (status AVAILABLE, booked_count + held_count
-< capacity, version equal) under one lock, which is the atomicity a single MySQL UPDATE statement
-has. Row locks (SELECT ... FOR UPDATE on a patient or a slot) are held by the connection until it
-commits, rolls back or closes, like InnoDB row locks.
-
-Waitlist invariant: after every change the fake checks that no slot has more live (OFFERED)
-offers than held seats, and records the highest number of live offers each slot ever had.
+SqliteRds runs the Lambdas' real SQL on SQLite: the eleven RDS tables of database/schema.sql
+(written in SQLite syntax below) loaded with the sample data INSERTs of schema.sql itself.
+Statements are translated minimally (%s -> ?, FOR UPDATE removed, INSERT IGNORE and ON DUPLICATE KEY UPDATE x = x -> INSERT OR
+IGNORE). A connection holds one global lock from its first statement until it commits, rolls
+back or closes, so concurrent transactions are serialised (stricter than InnoDB row locks,
+which is enough to check the business rules).
 """
 import copy
+import json
 import re
+import sqlite3
 import threading
-import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 
 import pymysql
 from botocore.exceptions import ClientError
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def client_error(code):
     return ClientError({"Error": {"Code": code, "Message": code}}, "op")
 
 
-# --------------------------------------------------------------------------- DynamoDB
-_TOKEN = re.compile(r"\s*(attribute_not_exists|attribute_exists|if_not_exists|AND|OR|\(|\)|,|<=|>=|<>|=|<|>|\+|-|[#:]?[A-Za-z_][A-Za-z0-9_]*)")
+# =============================================================================== DynamoDB
+_TOKEN = re.compile(r"\s*(attribute_not_exists|attribute_exists|if_not_exists|BETWEEN|AND|OR|NOT|\(|\)|,|<=|>=|<>|=|<|>|\+|-|[#:]?[A-Za-z_][A-Za-z0-9_]*)")
 
 
 def _tokens(text):
@@ -49,19 +52,24 @@ def _tokens(text):
     return out
 
 
+def _cmp(value):
+    return float(value) if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool) else value
+
+
 class _Eval:
     def __init__(self, item, names, values):
         self.item, self.names, self.values = item, names or {}, values or {}
+        self.used_values = set()
 
     def name(self, tok):
         return self.names.get(tok, tok)
 
     def operand(self, tok):
         if tok.startswith(":"):
+            self.used_values.add(tok)
             return self.values[tok]
         return self.item.get(self.name(tok))
 
-    # condition grammar: or_expr := and_expr (OR and_expr)* ; and_expr := term (AND term)*
     def condition(self, text):
         self.t, self.i = _tokens(text), 0
         result = self._or()
@@ -80,54 +88,59 @@ class _Eval:
         value = self._and()
         while self._peek() == "OR":
             self._next()
-            value = self._and() or value
+            other = self._and()
+            value = value or other
         return value
 
     def _and(self):
         value = self._term()
         while self._peek() == "AND":
             self._next()
-            value = self._term() and value
+            other = self._term()
+            value = value and other
         return value
 
     def _term(self):
         tok = self._next()
+        if tok == "NOT":
+            return not self._term()
         if tok == "(":
             value = self._or()
             assert self._next() == ")"
             return value
-        if tok == "attribute_not_exists":
+        if tok in ("attribute_not_exists", "attribute_exists"):
             assert self._next() == "("
             attr = self.name(self._next())
             assert self._next() == ")"
-            return attr not in self.item
-        if tok == "attribute_exists":
-            assert self._next() == "("
-            attr = self.name(self._next())
-            assert self._next() == ")"
-            return attr in self.item
+            return (attr in self.item) == (tok == "attribute_exists")
         left = self.operand(tok)
         op = self._next()
+        if op == "BETWEEN":
+            low = self.operand(self._next())
+            assert self._next() == "AND"
+            high = self.operand(self._next())
+            return left is not None and _cmp(low) <= _cmp(left) <= _cmp(high)
         right = self.operand(self._next())
         if op == "=":
-            return left == right
+            return _cmp(left) == _cmp(right)
+        if op == "<>":
+            return _cmp(left) != _cmp(right)
         if left is None or right is None:
             return False
-        return {"<": left < right, ">": left > right, "<=": left <= right, ">=": left >= right,
-                "<>": left != right}[op]
+        left, right = _cmp(left), _cmp(right)
+        return {"<": left < right, ">": left > right, "<=": left <= right, ">=": left >= right}[op]
 
-    # update grammar: SET a = expr, b = expr ; expr := operand ((+|-) operand)?
     def apply_update(self, text):
         add = re.match(r"^\s*ADD\s+(\S+)\s+(:\w+)\s*$", text)
         if add:
             attr = self.name(add.group(1))
-            self.item[attr] = self.item.get(attr, 0) + self.values[add.group(2)]
+            self.item[attr] = self.item.get(attr, 0) + self.operand(add.group(2))
             return
+        removed = []
         removal = re.search(r"\sREMOVE\s+(.*)$", text, flags=re.I)
         if removal:
             text = text[:removal.start()]
-            for token in removal.group(1).split(","):
-                self.item.pop(self.name(token.strip()), None)
+            removed = [self.name(token.strip()) for token in removal.group(1).split(",")]
         body = re.sub(r"^\s*SET\s+", "", text, flags=re.I)
         parts, depth, cur = [], 0, ""
         for ch in body:
@@ -140,15 +153,21 @@ class _Eval:
         parts.append(cur)
         updates = {}
         for part in parts:
+            if not part.strip():
+                continue
             target, expr = part.split("=", 1)
             self.t, self.i = _tokens(expr), 0
             value = self._value()
             if self._peek() in ("+", "-"):
                 op = self._next()
                 other = self._value()
+                if value is None:
+                    raise client_error("ValidationException")  # arithmetic on a missing attribute
                 value = value + other if op == "+" else value - other
             updates[self.name(target.strip())] = value
         self.item.update(updates)
+        for attr in removed:
+            self.item.pop(attr, None)
 
     def _value(self):
         tok = self._next()
@@ -163,455 +182,359 @@ class _Eval:
 
 
 class FakeTable:
-    def __init__(self, key_name, items=None, read_latency=0.0, indexes=None):
-        self.key_name, self.items, self.lock = key_name, {}, threading.Lock()
-        self.indexes = indexes or {}      # name -> (hash attr, range attr or None)
-        self.hidden_from_indexes = {}     # key -> number of index queries that still do not show it (lag)
-        self.read_latency = read_latency  # simulated network delay: widens the read-then-write window
+    def __init__(self, hash_key, range_key=None, indexes=None, items=None):
+        self.hash_key, self.range_key = hash_key, range_key
+        self.indexes = indexes or {}          # name -> (hash attr, range attr or None)
+        self.items, self.lock = {}, threading.Lock()
+        self.fail_next = {}                   # operation -> how many of the next calls raise
         self.calls = {"update_item": 0, "conflicts": 0}
         for item in items or []:
-            self.items[item[key_name]] = copy.deepcopy(item)
+            self.items[self._key(item)] = copy.deepcopy(item)
+
+    def _key(self, item):
+        return (item[self.hash_key], item.get(self.range_key) if self.range_key else None)
+
+    def _maybe_fail(self, operation):
+        if self.fail_next.get(operation):
+            self.fail_next[operation] -= 1
+            raise client_error("InternalServerError")
 
     def get_item(self, Key, ConsistentRead=False):
         with self.lock:
-            item = self.items.get(Key[self.key_name])
-            found = {"Item": copy.deepcopy(item)} if item is not None else {}
-        if self.read_latency:
-            time.sleep(self.read_latency)  # the caller now holds a possibly stale copy
-        return found
+            self._maybe_fail("get_item")
+            item = self.items.get(self._key(Key))
+            return {"Item": copy.deepcopy(item)} if item is not None else {}
 
-    def put_item(self, Item, ConditionExpression=None, **kw):
+    def put_item(self, Item, ConditionExpression=None, ExpressionAttributeNames=None, ExpressionAttributeValues=None):
         with self.lock:
-            existing = self.items.get(Item[self.key_name])
-            if ConditionExpression and not _Eval(existing or {}, kw.get("ExpressionAttributeNames"),
-                                                  kw.get("ExpressionAttributeValues")).condition(ConditionExpression):
+            self._maybe_fail("put_item")
+            existing = self.items.get(self._key(Item))
+            if ConditionExpression and not _Eval(existing or {}, ExpressionAttributeNames,
+                                                  ExpressionAttributeValues).condition(ConditionExpression):
                 raise client_error("ConditionalCheckFailedException")
-            self.items[Item[self.key_name]] = copy.deepcopy(Item)
+            self.items[self._key(Item)] = copy.deepcopy(Item)
 
     def update_item(self, Key, UpdateExpression, ConditionExpression=None, ExpressionAttributeNames=None,
                     ExpressionAttributeValues=None, ReturnValues=None):
         with self.lock:
+            self._maybe_fail("update_item")
             self.calls["update_item"] += 1
-            item = self.items.get(Key[self.key_name])
-            if item is None:
-                if ConditionExpression is None and not UpdateExpression.strip().startswith("ADD"):
-                    raise client_error("ValidationException")
-                item = {}
+            key = self._key(Key)
+            item = copy.deepcopy(self.items.get(key)) or {}
             ev = _Eval(item, ExpressionAttributeNames, ExpressionAttributeValues)
             if ConditionExpression and not ev.condition(ConditionExpression):
                 self.calls["conflicts"] += 1
                 raise client_error("ConditionalCheckFailedException")
             ev.apply_update(UpdateExpression)
-            item.setdefault(self.key_name, Key[self.key_name])
-            self.items[Key[self.key_name]] = item
-            return {"Attributes": copy.deepcopy(item)}
+            unused = set(ExpressionAttributeValues or {}) - ev.used_values
+            assert not unused, f"unused expression values {unused} (DynamoDB rejects them)"
+            item.update(Key)
+            self.items[key] = item
+            return {"Attributes": copy.deepcopy(item)} if ReturnValues else {}
 
-    def query(self, IndexName, KeyConditionExpression, ExpressionAttributeValues=None, ExpressionAttributeNames=None,
-              FilterExpression=None, ScanIndexForward=True, ExclusiveStartKey=None, **kw):
-        hash_attr, range_attr = self.indexes[IndexName]
+    def delete_item(self, Key, ConditionExpression=None, ExpressionAttributeNames=None,
+                    ExpressionAttributeValues=None):
+        with self.lock:
+            self._maybe_fail("delete_item")
+            key = self._key(Key)
+            if ConditionExpression and not _Eval(self.items.get(key) or {}, ExpressionAttributeNames,
+                                                  ExpressionAttributeValues).condition(ConditionExpression):
+                raise client_error("ConditionalCheckFailedException")
+            self.items.pop(key, None)
+
+    def query(self, KeyConditionExpression, IndexName=None, ExpressionAttributeValues=None,
+              ExpressionAttributeNames=None, FilterExpression=None, ScanIndexForward=True, ConsistentRead=False,
+              ExclusiveStartKey=None, **kw):
+        if IndexName:
+            assert not ConsistentRead, "global secondary indexes do not support consistent reads"
+            hash_attr, range_attr = self.indexes[IndexName]
+        else:
+            hash_attr, range_attr = self.hash_key, self.range_key
         names, values = ExpressionAttributeNames or {}, ExpressionAttributeValues or {}
         with self.lock:
-            lagging = {k for k, n in self.hidden_from_indexes.items() if n > 0}
-            for k in lagging:
-                self.hidden_from_indexes[k] -= 1
-            rows = [copy.deepcopy(i) for k, i in self.items.items()
-                    if hash_attr in i and (range_attr is None or range_attr in i) and k not in lagging]
-        condition = KeyConditionExpression
-        rows = [r for r in rows if _Eval(r, names, values).condition(
-            re.sub(r"(\S+) BETWEEN (:\w+) AND (:\w+)", r"\1 >= \2 AND \1 <= \3", condition))]
+            self._maybe_fail("query")
+            rows = [copy.deepcopy(i) for i in self.items.values()
+                    if hash_attr in i and (range_attr is None or range_attr in i)]
+        rows = [r for r in rows if _Eval(r, names, values).condition(KeyConditionExpression)]
         if FilterExpression:
             rows = [r for r in rows if _Eval(r, names, values).condition(FilterExpression)]
         if range_attr:
-            rows.sort(key=lambda r: (r[range_attr], r[self.key_name]), reverse=not ScanIndexForward)
+            rows.sort(key=lambda r: (r[range_attr], str(r[self.hash_key])), reverse=not ScanIndexForward)
         return {"Items": rows}
 
-    def delete_item(self, Key, **kw):
+    def scan(self, FilterExpression=None, ExpressionAttributeNames=None, ExpressionAttributeValues=None,
+             ExclusiveStartKey=None, **kw):
         with self.lock:
-            self.items.pop(Key[self.key_name], None)
+            self._maybe_fail("scan")
+            rows = [copy.deepcopy(i) for i in self.items.values()]
+        if FilterExpression:
+            rows = [r for r in rows if _Eval(r, ExpressionAttributeNames, ExpressionAttributeValues).condition(FilterExpression)]
+        return {"Items": rows}
 
-
-
-
-class FakeDynamo:
-    def __init__(self, **tables):
-        self.tables = tables
-
-    def Table(self, name):
-        return self.tables[name]
-
-
-def appointments_table(items=None):
-    """An appointments table with the four indexes of infrastructure/data.yaml."""
-    return FakeTable("appointment_id", items, indexes={
-        "PatientIndex": ("patient_id", "start_time_utc"),
-        "DoctorIndex": ("doctor_id", "start_time_utc"),
-        "SlotIndex": ("slot_id", None),
-        "StatusStartIndex": ("status", "start_time_utc")})
-
-
-# --------------------------------------------------------------------------- MySQL (slots, ledger)
-
-def slot_row(slot_id="7#4#20261201T033000Z", doctor_id=7, capacity=3, booked=0, hours_ahead=72, version=0,
-             status="AVAILABLE", ctype=4, fee=Decimal("500.00"), start=None, held=0):
-    """One row of the RDS `slots` table in the shape slot_store.SLOT_SELECT returns."""
-    start = start or (datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None) + timedelta(hours=hours_ahead))
-    return {"slot_id": slot_id, "doctor_id": doctor_id, "slot_date": start.date(), "consultation_type_id": ctype,
-            "consultation_name": "General Consultation", "start_time_utc": start,
-            "end_time_utc": start + timedelta(hours=1), "timezone_name": "Asia/Kolkata",
-            "local_start": start.time(), "duration_minutes": 60, "slot_fee": fee, "current_fee": fee,
-            "capacity": capacity, "booked_count": booked, "held_count": held, "version": version, "status": status,
-            "availability_pattern_id": 1}
-
-
-class FakeRds:
-    """Shared state of the fake MySQL database; every FakeConn works on it."""
-
-    def __init__(self, patients=(), slots=(), fee=Decimal("500.00"), read_latency=0.0):
-        self.lock = threading.Lock()
-        self.patient_locks = {int(p): threading.Lock() for p in patients}
-        self.slots = {r["slot_id"]: copy.deepcopy(r) for r in slots}
-        self.fees = {}
-        self.default_fee = fee
-        self.ledger = {}
-        self.read_latency = read_latency
-        self.fail_release = 0     # the next N seat releases raise
-        self.statements = []
-        for row in self.slots.values():
-            row.setdefault("held_count", 0)
-        # Milestone 6: waitlist tables and InnoDB-like row locks on slots
-        self.slot_locks = {}
-        self.entries, self.offers = {}, {}
-        self.next_entry = self.next_offer = 1
-        self.join_clock = 0
-        self.max_live_offers = {}       # slot_id -> highest number of live offers ever seen
-        self.invariant_violations = []
-
-    def slot_lock(self, slot_id):
+    def all(self):
         with self.lock:
-            return self.slot_locks.setdefault(slot_id, threading.Lock())
+            return [copy.deepcopy(i) for i in self.items.values()]
 
-    def check_invariant(self):
-        """Called under self.lock after every waitlist change."""
-        for slot_id, row in self.slots.items():
-            live = sum(1 for o in self.offers.values() if o["slot_id"] == slot_id and o["status"] == "OFFERED")
-            self.max_live_offers[slot_id] = max(self.max_live_offers.get(slot_id, 0), live)
-            if live > row.get("held_count", 0) or row["booked_count"] + row.get("held_count", 0) > row["capacity"]:
-                self.invariant_violations.append((slot_id, live, row.get("held_count"), row["booked_count"]))
+
+def make_tables():
+    """The DynamoDB tables of infrastructure/data.yaml, keyed like medislot_shared.TABLE_ENV."""
+    return {
+        "slot_state": FakeTable("slot_id", indexes={"DoctorDateIndex": ("doctor_id", "slot_date")}),
+        "waitlists": FakeTable("slot_id", "queue_key", indexes={
+            "WaitingQueueIndex": ("queue_slot", "queue_key"), "PatientWaitlistIndex": ("patient_id", "queue_key")}),
+        "offers": FakeTable("slot_id", "offer_id", indexes={"PatientOffersIndex": ("patient_id", "created_at")}),
+        "idempotency": FakeTable("user_id", "idempotency_key_hash"),
+        "notification_log": FakeTable("event_id", "dispatch_key", indexes={"RetryQueueIndex": ("status", "next_attempt_key")}),
+    }
+
+
+def slot_item(slot_id=None, doctor_id=102, ctype=4, capacity=3, booked=0, hours_ahead=72, status="AVAILABLE",
+              fee="300.00", start=None, duration=60, name=None, pattern_id=6, tz="Asia/Kolkata"):
+    """One slot-state item (attribute names of the ER diagram). Default: doctor 102, Health Camp Session."""
+    start = start or (datetime.now(timezone.utc).replace(second=0, microsecond=0) + timedelta(hours=hours_ahead))
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    end = start + timedelta(minutes=duration)
+    local = start.astimezone(__import__("zoneinfo").ZoneInfo(tz))
+    iso = lambda v: v.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
+    slot_id = slot_id or f"{doctor_id}#{ctype}#{start.astimezone(timezone.utc):%Y%m%dT%H%M%SZ}"
+    names = {1: "Quick Consult", 2: "Standard Consult", 3: "Detailed Consult", 4: "Health Camp Session"}
+    return {"slot_id": slot_id, "doctor_id": str(doctor_id), "slot_date": local.date().isoformat(),
+            "consultation_type_id": ctype, "consultation_name": name or names.get(ctype, "Consult"),
+            "availability_pattern_id": pattern_id, "start_time_utc": iso(start), "end_time_utc": iso(end),
+            "timezone": tz, "local_date": local.date().isoformat(), "local_start": local.strftime("%H:%M"),
+            "duration_minutes": duration, "fee": fee, "capacity": capacity, "booked_count": booked,
+            "status": status, "start_at_utc": iso(start), "end_at_utc": iso(end), "timezone_name": tz,
+            "updated_at": iso(datetime.now(timezone.utc))}
+
+
+# =============================================================================== RDS (SQLite)
+SQLITE_SCHEMA = """
+CREATE TABLE users (
+    user_id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('DOCTOR','PATIENT')), account_status TEXT NOT NULL DEFAULT 'ACTIVE',
+    created_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')),
+    updated_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')));
+CREATE TABLE patients (
+    user_id INTEGER PRIMARY KEY REFERENCES users (user_id), first_name TEXT NOT NULL, last_name TEXT NOT NULL,
+    phone TEXT NOT NULL, date_of_birth date NOT NULL, gender TEXT NOT NULL, address TEXT NOT NULL,
+    city TEXT NULL, emergency_contact_name TEXT NULL, emergency_contact_phone TEXT NULL,
+    created_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')),
+    updated_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')));
+CREATE TABLE hospitals (
+    hospital_id INTEGER PRIMARY KEY AUTOINCREMENT, hospital_name TEXT NOT NULL, city TEXT NOT NULL,
+    state TEXT NOT NULL, is_active BOOLEAN NOT NULL DEFAULT 1,
+    created_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')),
+    updated_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')), UNIQUE (hospital_name, city));
+CREATE TABLE specializations (
+    specialization_id INTEGER PRIMARY KEY AUTOINCREMENT, specialization_name TEXT NOT NULL UNIQUE,
+    is_active BOOLEAN NOT NULL DEFAULT 1,
+    created_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')),
+    updated_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')));
+CREATE TABLE doctors (
+    user_id INTEGER PRIMARY KEY REFERENCES users (user_id), first_name TEXT NOT NULL, last_name TEXT NOT NULL,
+    phone TEXT NOT NULL, date_of_birth date NOT NULL, gender TEXT NOT NULL, address TEXT NOT NULL,
+    specialization_id INTEGER NOT NULL REFERENCES specializations (specialization_id),
+    hospital_id INTEGER NOT NULL REFERENCES hospitals (hospital_id), license_number TEXT NOT NULL UNIQUE,
+    years_of_experience INTEGER NOT NULL, clinic_address TEXT NOT NULL, photo_key TEXT NULL,
+    created_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')),
+    updated_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')));
+CREATE TABLE consultation_types (
+    consultation_type_id INTEGER PRIMARY KEY, consultation_name TEXT NOT NULL UNIQUE, duration_minutes INTEGER NOT NULL,
+    min_capacity INTEGER NOT NULL DEFAULT 1, max_capacity INTEGER NOT NULL DEFAULT 1,
+    created_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')),
+    updated_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')));
+CREATE TABLE doctor_consultation_types (
+    doctor_id INTEGER NOT NULL REFERENCES doctors (user_id),
+    consultation_type_id INTEGER NOT NULL REFERENCES consultation_types (consultation_type_id),
+    fee DECIMAL(10,2) NOT NULL DEFAULT 0, slot_capacity INTEGER NOT NULL DEFAULT 1, is_active BOOLEAN NOT NULL DEFAULT 1,
+    created_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')),
+    updated_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')),
+    PRIMARY KEY (doctor_id, consultation_type_id));
+CREATE TABLE availability_patterns (
+    availability_pattern_id INTEGER PRIMARY KEY AUTOINCREMENT, doctor_id INTEGER NOT NULL REFERENCES doctors (user_id),
+    consultation_type_id INTEGER NULL, weekday INTEGER NOT NULL, start_time time NOT NULL, end_time time NOT NULL,
+    timezone_name TEXT NOT NULL, effective_from date NOT NULL, effective_to date NULL, is_active BOOLEAN NOT NULL DEFAULT 1,
+    created_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')),
+    updated_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')),
+    FOREIGN KEY (doctor_id, consultation_type_id) REFERENCES doctor_consultation_types (doctor_id, consultation_type_id));
+CREATE TABLE doctor_blackouts (
+    blackout_id INTEGER PRIMARY KEY AUTOINCREMENT, doctor_id INTEGER NOT NULL REFERENCES doctors (user_id),
+    blackout_date date NOT NULL, reason TEXT NULL,
+    created_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')), UNIQUE (doctor_id, blackout_date));
+CREATE TABLE appointments (
+    appointment_id INTEGER PRIMARY KEY AUTOINCREMENT, doctor_id INTEGER NOT NULL REFERENCES doctors (user_id),
+    patient_id INTEGER NOT NULL REFERENCES patients (user_id), slot_id TEXT NOT NULL,
+    consultation_type_id INTEGER NOT NULL REFERENCES consultation_types (consultation_type_id),
+    status TEXT NOT NULL DEFAULT 'CONFIRMED' CHECK (status IN ('CONFIRMED','RESCHEDULING','COMPLETED','NO_SHOW',
+        'CANCELLED_BY_PATIENT','CANCELLED_BY_DOCTOR')),
+    outcome TEXT NULL CHECK (outcome IS NULL OR outcome IN ('COMPLETED','NO_SHOW')),
+    scheduled_start_utc timestamp NOT NULL, scheduled_end_utc timestamp NOT NULL,
+    created_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')),
+    updated_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')),
+    FOREIGN KEY (doctor_id, consultation_type_id) REFERENCES doctor_consultation_types (doctor_id, consultation_type_id),
+    CHECK (scheduled_start_utc < scheduled_end_utc));
+CREATE TABLE refund_ledger (
+    refund_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    appointment_id INTEGER NOT NULL UNIQUE REFERENCES appointments (appointment_id),
+    patient_id INTEGER NOT NULL REFERENCES patients (user_id), doctor_id INTEGER NOT NULL REFERENCES doctors (user_id),
+    slot_id TEXT NOT NULL, scheduled_start_utc timestamp NOT NULL,
+    trigger_type TEXT NOT NULL CHECK (trigger_type IN ('PATIENT_CANCELLATION','DOCTOR_CANCELLATION','NO_SHOW')),
+    tier TEXT NOT NULL, refund_percent DECIMAL(5,2) NOT NULL, fee_amount DECIMAL(10,2) NOT NULL,
+    refund_amount DECIMAL(10,2) NOT NULL, deduction_amount DECIMAL(10,2) NOT NULL, hours_before_start DECIMAL(10,2) NULL,
+    currency TEXT NOT NULL DEFAULT 'INR',
+    created_at timestamp NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')),
+    CHECK (refund_amount >= 0 AND deduction_amount >= 0 AND refund_amount <= fee_amount));
+CREATE TRIGGER appointments_updated_at AFTER UPDATE ON appointments FOR EACH ROW
+    WHEN NEW.updated_at IS OLD.updated_at
+    BEGIN UPDATE appointments SET updated_at = strftime('%Y-%m-%d %H:%M:%f','now')
+          WHERE appointment_id = NEW.appointment_id; END;
+"""
+
+
+def _parse_timestamp(raw):
+    return datetime.fromisoformat(raw.decode().replace("T", " "))
+
+
+sqlite3.register_adapter(datetime, lambda d: (d.astimezone(timezone.utc).replace(tzinfo=None) if d.tzinfo else d)
+                         .strftime("%Y-%m-%d %H:%M:%S.%f"))
+sqlite3.register_adapter(date, lambda d: d.isoformat())
+sqlite3.register_adapter(time, lambda t: t.isoformat())
+sqlite3.register_adapter(Decimal, str)
+sqlite3.register_converter("timestamp", _parse_timestamp)
+sqlite3.register_converter("date", lambda raw: date.fromisoformat(raw.decode()[:10]))
+
+
+def sample_inserts():
+    """The sample-data INSERT statements of database/schema.sql, in SQLite syntax."""
+    text = "\n".join(line for line in (ROOT / "database" / "schema.sql").read_text().splitlines()
+                     if not line.strip().startswith("--"))
+    return [s.strip().replace("INSERT IGNORE", "INSERT OR IGNORE") for s in text.split(";")
+            if s.strip().upper().startswith("INSERT IGNORE")]
+
+
+class SqliteRds:
+    """The fake MySQL database. connect() hands out connections like db_connect() does."""
+
+    def __init__(self, seed=True):
+        self.db = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_DECLTYPES, check_same_thread=False,
+                                  isolation_level=None)
+        self.db.execute("PRAGMA foreign_keys = ON")
+        self.db.executescript(SQLITE_SCHEMA)
+        if seed:
+            for statement in sample_inserts():
+                self.db.execute(statement)
+        self.lock = threading.RLock()
+        self.connections = 0
 
     def connect(self):
-        return FakeConn(self)
+        self.connections += 1
+        return SqliteConn(self)
 
-    def fee_for(self, doctor_id, ctype):
-        return self.fees.get((doctor_id, ctype), self.default_fee)
+    def rows(self, sql, args=()):
+        """Read rows directly (test assertions)."""
+        with self.lock:
+            cur = self.db.execute(sql.replace("%s", "?"), args)
+            names = [c[0] for c in cur.description]
+            return [dict(zip(names, r)) for r in cur.fetchall()]
 
+    def execute(self, sql, args=()):
+        with self.lock:
+            return self.db.execute(sql.replace("%s", "?"), args)
 
-class FakeConn:
-    def __init__(self, state):
-        self.state, self.held = state, []
-        self.locked_slots = set()
-        self._one, self._all, self.rowcount, self.lastrowid = None, [], 0, None
-
-    def cursor(self): return self
-    def __enter__(self): return self
-    def __exit__(self, *a): return False
-    def fetchone(self): return self._one
-    def fetchall(self): return self._all
-
-    def _release_locks(self):
-        while self.held:
-            self.held.pop().release()
-        self.locked_slots.clear()
-
-    def commit(self): self._release_locks()
-    def rollback(self): self._release_locks()
-    def close(self): self._release_locks()
+    def appointments(self, **where):
+        sql = "SELECT * FROM appointments"
+        if where:
+            sql += " WHERE " + " AND ".join(f"{k} = ?" for k in where)
+        return self.rows(sql + " ORDER BY appointment_id", tuple(where.values()))
 
 
-    # ------------------------------------------------------------------ Milestone 6: waitlist
-    def _lock_slot_row(self, slot_id):
-        if slot_id not in self.locked_slots:
-            lock = self.state.slot_lock(slot_id)
-            lock.acquire()
-            self.held.append(lock)
-            self.locked_slots.add(slot_id)
+def translate(sql):
+    sql = re.sub(r"\s+FOR UPDATE(\s+OF\s+\w+)?", "", sql)
+    if re.search(r"ON DUPLICATE KEY UPDATE \w+ = \w+\s*$", sql):  # MySQL "insert unless it exists"
+        sql = re.sub(r"\s*ON DUPLICATE KEY UPDATE \w+ = \w+\s*$", "", sql).replace("INSERT INTO", "INSERT OR IGNORE INTO", 1)
+    sql = sql.replace("INSERT IGNORE", "INSERT OR IGNORE")
+    return sql.replace("%s", "?")
 
-    def _waitlist_sql(self, n, a):
-        """Statements of shared/waitlist_store.py. Returns True when the statement was handled."""
-        st = self.state
-        if n.startswith("SELECT slot_id, doctor_id, consultation_type_id, start_time_utc, end_time_utc, capacity, "
-                        "booked_count, held_count, status FROM slots WHERE slot_id = %s FOR UPDATE"):
-            self._lock_slot_row(a[0])
-            with st.lock:
-                row = st.slots.get(a[0])
-                self._one = {k: row[k] for k in ("slot_id", "doctor_id", "consultation_type_id", "start_time_utc",
-                             "end_time_utc", "capacity", "booked_count", "held_count", "status")} if row else None
-            return True
-        if n == "SELECT slot_id FROM slots WHERE held_count > 0":
-            with st.lock:
-                self._all = [{"slot_id": sid} for sid, r in st.slots.items() if r["held_count"] > 0]
-            return True
-        if n.startswith("SELECT entry_id, status, joined_at FROM waitlist_entries WHERE slot_id = %s AND patient_id = %s"):
-            with st.lock:
-                rows = [dict(e) for e in st.entries.values() if e["slot_id"] == a[0] and e["patient_id"] == a[1]
-                        and e["status"] in ("WAITING", "OFFERED")]
-            self._one = rows[0] if rows else None
-            return True
-        if n.startswith("SELECT COUNT(*) AS n FROM waitlist_entries WHERE patient_id = %s"):
-            with st.lock:
-                self._one = {"n": sum(1 for e in st.entries.values() if e["patient_id"] == a[0]
-                                      and e["status"] in ("WAITING", "OFFERED"))}
-            return True
-        if n.startswith("INSERT INTO waitlist_entries"):
-            with st.lock:
-                if any(e["slot_id"] == a[0] and e["patient_id"] == a[1] and e["status"] in ("WAITING", "OFFERED")
-                       for e in st.entries.values()):
-                    raise pymysql.err.IntegrityError(1062, "Duplicate entry for key uq_waitlist_active")
-                entry_id, st.next_entry = st.next_entry, st.next_entry + 1
-                st.join_clock += 1
-                st.entries[entry_id] = {"entry_id": entry_id, "slot_id": a[0], "patient_id": a[1], "status": "WAITING",
-                                        "joined_at": datetime(2026, 1, 1) + timedelta(microseconds=st.join_clock)}
-            self.lastrowid, self.rowcount = entry_id, 1
-            return True
-        if n.startswith("SELECT entry_id, patient_id FROM waitlist_entries WHERE slot_id = %s AND status = 'WAITING'"):
-            with st.lock:
-                rows = sorted((dict(e) for e in st.entries.values() if e["slot_id"] == a[0] and e["status"] == "WAITING"),
-                              key=lambda e: (e["joined_at"], e["entry_id"]))
-            self._all = [{"entry_id": e["entry_id"], "patient_id": e["patient_id"]} for e in rows]
-            return True
-        if n.startswith("UPDATE waitlist_entries SET status = %s WHERE entry_id = %s AND status = %s"):
-            with st.lock:
-                entry = st.entries.get(a[1])
-                if entry and entry["status"] == a[2]:
-                    entry["status"] = a[0]
-                    self.rowcount = 1
-            return True
-        if n.startswith("SELECT w.entry_id, w.slot_id, w.status, w.joined_at, o.offer_id"):
-            with st.lock:
-                rows = []
-                for e in st.entries.values():
-                    if e["patient_id"] != a[0] or e["status"] not in ("WAITING", "OFFERED"):
-                        continue
-                    slot = st.slots[e["slot_id"]]
-                    live = [o for o in st.offers.values() if o["entry_id"] == e["entry_id"] and o["status"] == "OFFERED"]
-                    rows.append({**e, "offer_id": live[0]["offer_id"] if live else None,
-                                 "expires_at": live[0]["expires_at"] if live else None,
-                                 "doctor_id": slot["doctor_id"], "consultation_type_id": slot["consultation_type_id"],
-                                 "consultation_name": slot["consultation_name"], "start_time_utc": slot["start_time_utc"],
-                                 "end_time_utc": slot["end_time_utc"], "timezone_name": slot["timezone_name"],
-                                 "fee": slot["slot_fee"], "first_name": "Asha", "last_name": "Rao"})
-            self._all = sorted(rows, key=lambda r: (r["start_time_utc"], r["entry_id"]))
-            return True
-        if n.startswith("SELECT offer_id, entry_id, patient_id, expires_at FROM waitlist_offers WHERE slot_id = %s"):
-            with st.lock:
-                self._all = [dict(o) for o in sorted(st.offers.values(), key=lambda o: o["offer_id"])
-                             if o["slot_id"] == a[0] and o["status"] == "OFFERED"]
-            return True
-        if n.startswith("SELECT offer_id, slot_id, entry_id, patient_id, status, offered_at, expires_at, appointment_id "
-                        "FROM waitlist_offers WHERE offer_id = %s"):
-            with st.lock:
-                offer = st.offers.get(a[0])
-                self._one = dict(offer) if offer else None
-            return True
-        if n.startswith("SELECT offer_id, slot_id, entry_id, patient_id, status, offered_at, expires_at, appointment_id "
-                        "FROM waitlist_offers WHERE entry_id = %s AND status = 'OFFERED'"):
-            with st.lock:
-                rows = [dict(o) for o in st.offers.values() if o["entry_id"] == a[0] and o["status"] == "OFFERED"]
-            self._one = rows[0] if rows else None
-            return True
-        if n.startswith("SELECT offer_id, slot_id FROM waitlist_offers WHERE status = 'OFFERED' AND expires_at <= %s"):
-            with st.lock:
-                rows = sorted((o for o in st.offers.values() if o["status"] == "OFFERED" and o["expires_at"] <= a[0]),
-                              key=lambda o: (o["expires_at"], o["offer_id"]))
-            self._all = [{"offer_id": o["offer_id"], "slot_id": o["slot_id"]} for o in rows[:a[1]]]
-            return True
-        if n.startswith("UPDATE waitlist_offers SET status = %s, resolved_at = %s, appointment_id = %s WHERE offer_id = %s"):
-            with st.lock:
-                offer = st.offers.get(a[3])
-                if offer and offer["status"] == "OFFERED":
-                    offer.update(status=a[0], resolved_at=a[1], appointment_id=a[2])
-                    self.rowcount = 1
-                st.check_invariant()
-            return True
-        if n.startswith("INSERT INTO waitlist_offers"):
-            with st.lock:
-                if any(o["entry_id"] == a[1] for o in st.offers.values()):
-                    raise pymysql.err.IntegrityError(1062, "Duplicate entry for key uq_offer_entry")
-                offer_id, st.next_offer = st.next_offer, st.next_offer + 1
-                st.offers[offer_id] = {"offer_id": offer_id, "slot_id": a[0], "entry_id": a[1], "patient_id": a[2],
-                                       "status": "OFFERED", "offered_at": a[3], "expires_at": a[4],
-                                       "resolved_at": None, "appointment_id": None}
-                st.check_invariant()
-            self.lastrowid, self.rowcount = offer_id, 1
-            return True
-        if n.startswith("UPDATE slots SET held_count = held_count - %s, version = version + 1 WHERE slot_id = %s"):
-            with st.lock:
-                row = st.slots.get(a[1])
-                if row and row["held_count"] >= a[2]:
-                    row["held_count"] -= a[0]
-                    row["version"] += 1
-                    self.rowcount = 1
-                st.check_invariant()
-            return True
-        if n.startswith("UPDATE slots SET held_count = held_count - 1, booked_count = booked_count + 1"):
-            with st.lock:
-                row = st.slots.get(a[0])
-                if row and row["held_count"] > 0 and row["status"] == "AVAILABLE":
-                    row["held_count"] -= 1
-                    row["booked_count"] += 1
-                    row["version"] += 1
-                    self.rowcount = 1
-            return True
-        if n.startswith("UPDATE waitlist_offers SET status = 'CANCELLED', resolved_at = %s WHERE slot_id = %s"):
-            with st.lock:
-                for o in st.offers.values():
-                    if o["slot_id"] == a[1] and o["status"] == "OFFERED":
-                        o.update(status="CANCELLED", resolved_at=a[0])
-            return True
-        if n.startswith("UPDATE waitlist_entries SET status = 'CLOSED' WHERE slot_id = %s"):
-            with st.lock:
-                for e in st.entries.values():
-                    if e["slot_id"] == a[0] and e["status"] in ("WAITING", "OFFERED"):
-                        e["status"] = "CLOSED"
-            return True
-        if n.startswith("UPDATE slots SET held_count = 0, version = version + 1 WHERE slot_id = %s"):
-            with st.lock:
-                row = st.slots.get(a[0])
-                if row and row["held_count"] > 0:
-                    row["held_count"], row["version"] = 0, row["version"] + 1
-                    self.rowcount = 1
-                st.check_invariant()
-            return True
-        if n.startswith("SELECT DISTINCT w.slot_id FROM waitlist_entries w JOIN slots s"):
-            with st.lock:
-                self._all = [{"slot_id": sid} for sid in sorted({e["slot_id"] for e in st.entries.values()
-                             if e["status"] in ("WAITING", "OFFERED") and st.slots[e["slot_id"]]["start_time_utc"] <= a[0]})]
-            return True
+
+class SqliteConn:
+    def __init__(self, rds):
+        self.rds, self.active, self.owner, self.closed = rds, False, False, False
+        self.rowcount, self.lastrowid, self._rows, self._names = 0, None, [], []
+
+    # pymysql-style API: conn.cursor() is a context manager; this fake uses the connection as cursor
+    def cursor(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
         return False
 
+    def _begin(self):
+        if not self.active:
+            self.rds.lock.acquire()
+            self.active = True
+            if not self.rds.db.in_transaction:
+                self.rds.db.execute("BEGIN")
+                self.owner = True
+
+    def _end(self, statement):
+        if self.active:
+            if self.owner and self.rds.db.in_transaction:
+                self.rds.db.execute(statement)
+            self.owner = self.active = False
+            self.rds.lock.release()
+
     def execute(self, sql, args=None):
-        n = " ".join(sql.split())
-        a = tuple(args or ())
-        st = self.state
-        self._one, self._all, self.rowcount = None, [], 0
-        st.statements.append(n)
-        if "FOR UPDATE OF p" in n:
-            lock = st.patient_locks.get(int(a[0]))
-            if lock is not None:
-                lock.acquire()
-                self.held.append(lock)
-                self._one = {"user_id": int(a[0])}
-            return
-        if n.startswith("SELECT s.slot_id") and n.endswith("WHERE s.slot_id = %s"):
-            with st.lock:
-                row = copy.deepcopy(st.slots.get(a[0]))
-            if st.read_latency:
-                time.sleep(st.read_latency)  # the caller now holds a possibly stale copy
-            self._one = row
-            return
-        if n.startswith("SELECT s.slot_id") and "s.doctor_id = %s AND s.slot_date BETWEEN %s AND %s" in n:
-            doctor, first, last, rest = a[0], a[1], a[2], list(a[3:])
-            ctype = rest.pop(0) if "AND s.consultation_type_id = %s" in n else None
-            now = rest.pop(0) if "s.status = 'AVAILABLE' AND s.start_time_utc >" in n else None
-            with st.lock:
-                rows = [copy.deepcopy(r) for r in st.slots.values()
-                        if r["doctor_id"] == doctor and first <= r["slot_date"] <= last
-                        and (ctype is None or r["consultation_type_id"] == ctype)]
-            if now is not None:
-                rows = [r for r in rows if r["status"] == "AVAILABLE" and r["start_time_utc"] > now]
-            else:
-                rows = [r for r in rows if r["status"] in ("AVAILABLE", "CANCELLED") or r["booked_count"] > 0]
-            self._all = sorted(rows, key=lambda r: (r["start_time_utc"], r["consultation_type_id"]))
-            return
-        if self._waitlist_sql(n, a):
-            return
-        if n.startswith("UPDATE slots SET booked_count = booked_count + 1"):
-            with st.lock:
-                row = st.slots.get(a[0])
-                if row and row["status"] == "AVAILABLE" and row["booked_count"] + row["held_count"] < row["capacity"] \
-                        and row["version"] == a[1]:
-                    row["booked_count"] += 1
-                    row["version"] += 1
-                    self.rowcount = 1
-            return
-        if n.startswith("UPDATE slots s SET s.booked_count = s.booked_count - 1"):
-            with st.lock:
-                if st.fail_release > 0:
-                    st.fail_release -= 1
-                    raise RuntimeError("seat release unavailable")
-                row = st.slots.get(a[0])
-                if row and row["booked_count"] > 0:
-                    row["booked_count"] -= 1
-                    waiting = any(e["slot_id"] == a[0] and e["status"] == "WAITING" for e in st.entries.values())
-                    if row["status"] == "AVAILABLE" and waiting:
-                        row["held_count"] += 1  # the seat goes to the waitlist, not to normal booking
-                    row["version"] += 1
-                    self.rowcount = 1
-                st.check_invariant()
-            return
-        if n.startswith("UPDATE slots SET status = 'CANCELLED'"):
-            with st.lock:
-                row = st.slots.get(a[0])
-                if row and row["status"] != "CANCELLED":
-                    row["status"], row["version"] = "CANCELLED", row["version"] + 1
-                    self.rowcount = 1
-            return
-        if n.startswith("DELETE FROM slots WHERE doctor_id = %s AND slot_date = %s AND booked_count = 0"):
-            with st.lock:
-                doomed = [sid for sid, r in st.slots.items() if r["doctor_id"] == a[0]
-                          and str(r["slot_date"]) == str(a[1]) and r["booked_count"] == 0]
-                for sid in doomed:
-                    del st.slots[sid]
-                    for table in (st.entries, st.offers):  # ON DELETE CASCADE
-                        for key in [k for k, v in table.items() if v["slot_id"] == sid]:
-                            del table[key]
-            self.rowcount = len(doomed)
-            return
-        if n.startswith("SELECT slot_id, end_time_utc FROM slots WHERE doctor_id = %s AND slot_date = %s"):
-            with st.lock:
-                rows = sorted((r for r in st.slots.values() if r["doctor_id"] == a[0]
-                               and str(r["slot_date"]) == str(a[1]) and r["booked_count"] > 0
-                               and r["status"] != "CANCELLED"), key=lambda r: r["start_time_utc"])
-            self._all = [{"slot_id": r["slot_id"], "end_time_utc": r["end_time_utc"]} for r in rows]
-            return
-        if n.startswith("SELECT dct.fee, doc.first_name"):
-            doctor, ctype = a
-            fee = st.fee_for(doctor, ctype)
-            self._one = None if fee is None else {"fee": fee, "first_name": "Asha", "last_name": "Rao"}
-            return
-        if n.startswith("INSERT INTO refund_ledger"):
-            (appointment_id, patient_id, doctor_id, slot_id, start, trigger, tier, percent,
-             fee, refund, deduction, hours, currency) = a
-            with st.lock:
-                if appointment_id in st.ledger:
-                    self.rowcount = 0  # ON DUPLICATE KEY UPDATE refund_id = refund_id: nothing changes
-                else:
-                    st.ledger[appointment_id] = {
-                        "refund_id": len(st.ledger) + 1, "appointment_id": appointment_id, "patient_id": patient_id,
-                        "doctor_id": doctor_id, "slot_id": slot_id, "scheduled_start_utc": start,
-                        "trigger_type": trigger, "tier": tier, "refund_percent": percent, "fee_amount": fee,
-                        "refund_amount": refund, "deduction_amount": deduction, "hours_before_start": hours,
-                        "currency": currency, "created_at": datetime.now(timezone.utc).replace(tzinfo=None)}
-                    self.rowcount = 1
-            return
-        if n.startswith("DELETE FROM refund_ledger WHERE appointment_id = %s AND trigger_type = %s"):
-            with st.lock:
-                row = st.ledger.get(a[0])
-                if row and row["trigger_type"] == a[1]:
-                    del st.ledger[a[0]]
-                    self.rowcount = 1
-            return
-        if n.startswith("SELECT COUNT(*) AS n, COALESCE(SUM(refund_amount), 0) AS total FROM refund_ledger"):
-            with st.lock:
-                rows = [r for r in st.ledger.values() if r["patient_id"] == a[0]]
-            self._one = {"n": len(rows), "total": sum((r["refund_amount"] for r in rows), Decimal("0"))}
-            return
-        if "FROM refund_ledger r JOIN doctors d" in n:
-            patient, size, offset = a
-            with st.lock:
-                rows = sorted((copy.deepcopy(r) for r in st.ledger.values() if r["patient_id"] == patient),
-                              key=lambda r: (r["created_at"], r["refund_id"]), reverse=True)
-            for r in rows:
-                r["doctor_first_name"], r["doctor_last_name"] = "Asha", "Rao"
-            self._all = rows[offset:offset + size]
-            return
-        raise AssertionError("unexpected SQL in test double: " + n[:120])
+        self._begin()
+        try:
+            cur = self.rds.db.execute(translate(sql), tuple(args or ()))
+        except sqlite3.IntegrityError as exc:
+            raise pymysql.err.IntegrityError(1062, str(exc))
+        self.rowcount, self.lastrowid = cur.rowcount, cur.lastrowid
+        if cur.description:
+            names = [c[0] for c in cur.description]
+            self._rows = [dict(zip(names, r)) for r in cur.fetchall()]
+        else:
+            self._rows = []
+        return self.rowcount
+
+    def fetchone(self):
+        return self._rows.pop(0) if self._rows else None
+
+    def fetchall(self):
+        rows, self._rows = self._rows, []
+        return rows
+
+    def commit(self):
+        self._end("COMMIT")
+
+    def rollback(self):
+        self._end("ROLLBACK")
+
+    def close(self):
+        self._end("ROLLBACK")
+        self.closed = True
+
+
+# =============================================================================== EventBridge
+class FakeEvents:
+    """Stands in for the EventBridge client: records every published event."""
+
+    def __init__(self):
+        self.events, self.lock, self.fail_next = [], threading.Lock(), 0
+
+    def put_events(self, Entries):
+        with self.lock:
+            if self.fail_next:
+                self.fail_next -= 1
+                raise RuntimeError("eventbridge unavailable")
+            for entry in Entries:
+                self.events.append((entry["DetailType"], json.loads(entry["Detail"])))
+        return {"FailedEntryCount": 0, "Entries": [{"EventId": "e"} for _ in Entries]}
+
+    def of(self, kind):
+        with self.lock:
+            return [d for k, d in self.events if k == kind]

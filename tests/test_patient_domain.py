@@ -13,14 +13,13 @@ for _sub in ("shared", "patient"):
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 for key, value in {"AWS_DEFAULT_REGION": "ap-south-1", "AWS_ACCESS_KEY_ID": "t", "AWS_SECRET_ACCESS_KEY": "t",
                    "DB_HOST_PARAMETER": "h", "DB_PORT_PARAMETER": "p", "DB_NAME_PARAMETER": "n",
-                   "DB_USERNAME_PARAMETER": "u", "DB_SECRET_ARN": "arn", "APPOINTMENTS_TABLE_NAME": "appointments",
-                   "ASSETS_BUCKET": "bucket"}.items():
+                   "DB_USERNAME_PARAMETER": "u", "DB_SECRET_ARN": "arn", "ASSETS_BUCKET": "bucket"}.items():
     os.environ.setdefault(key, value)
 
 import aws_stubs  # noqa: E402,F401
 import patient_domain as pd  # noqa: E402
-import slot_store  # noqa: E402
-from fakes_booking import FakeConn, FakeDynamo, FakeRds, appointments_table, slot_row  # noqa: E402
+import medislot_shared as shared  # noqa: E402
+from fakes_booking import SqliteRds, make_tables, slot_item  # noqa: E402
 
 
 class Conn:
@@ -135,27 +134,20 @@ class ProfileCrudTests(unittest.TestCase):
 
 
 class DeleteTests(unittest.TestCase):
-    def appointment(self, aid, status, hours):
-        start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=hours)
-        return {"appointment_id": str(aid), "patient_id": "7", "doctor_id": "3", "slot_id": f"3#1#{aid}",
-                "status": status, "start_time_utc": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "end_time_utc": (start + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    """Account deletion checks the patient's appointments (RDS appointments table)."""
 
-    def run_delete(self, *appointments):
-        table = appointments_table()
-        for item in appointments:
-            table.items[item["appointment_id"]] = item
-        conn = Conn(ones=[{"user_id": 7, "account_status": "ACTIVE"}])
-        with mock.patch.object(pd, "ddb", FakeDynamo(appointments=table)), \
-             mock.patch.object(pd, "_revoke_refresh_tokens", return_value=2) as revoke:
+    def run_delete(self, total=0, upcoming=0):
+        conn = Conn(ones=[{"user_id": 7, "account_status": "ACTIVE"}, {"total": total, "upcoming": upcoming}])
+        with mock.patch.object(pd, "_revoke_refresh_tokens", return_value=2) as revoke:
             status, body = call(conn, "DELETE", "/patients/me")
         return status, conn, revoke
 
     def test_blocked_with_upcoming_appointments(self):
-        status, conn, revoke = self.run_delete(self.appointment(1, "CONFIRMED", 48))
+        status, conn, revoke = self.run_delete(total=1, upcoming=1)
         self.assertEqual(status, 409)
         self.assertFalse(conn.committed)
         revoke.assert_not_called()
+        self.assertTrue(any("FROM appointments" in s[0] for s in conn.sql))
 
     def test_hard_delete_without_history(self):
         status, conn, revoke = self.run_delete()
@@ -164,11 +156,22 @@ class DeleteTests(unittest.TestCase):
         revoke.assert_called_once_with(7)
 
     def test_anonymise_with_history(self):
-        status, conn, _ = self.run_delete(self.appointment(1, "COMPLETED", -48),
-                                          self.appointment(2, "CANCELLED_BY_PATIENT", 24))
+        status, conn, _ = self.run_delete(total=2, upcoming=0)
         self.assertEqual(status, 200)
         self.assertFalse(any(s[0].startswith("DELETE FROM") for s in conn.sql))
         self.assertTrue(any("account_status = 'INACTIVE'" in s[0] for s in conn.sql))
+
+    def test_the_history_query_runs_on_the_real_schema(self):
+        rds = SqliteRds()
+        self.addCleanup(rds.db.close)
+        start = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=2)
+        rds.execute("""INSERT INTO appointments (doctor_id, patient_id, slot_id, consultation_type_id, status,
+            scheduled_start_utc, scheduled_end_utc) VALUES (101, 201, 'x', 2, 'CONFIRMED', %s, %s)""",
+                    (start, start + timedelta(minutes=30)))
+        conn = rds.connect()
+        self.assertEqual(shared.has_upcoming_or_history(conn, 201), (True, True))
+        self.assertEqual(shared.has_upcoming_or_history(conn, 202), (False, False))
+        conn.close()
 
 
 class SearchTests(unittest.TestCase):
@@ -238,17 +241,27 @@ class PublicProfileTests(unittest.TestCase):
 
 
 class SlotAvailabilityTests(unittest.TestCase):
+    """The patient's slot browser reads slot-state items (DynamoDB) through medislot_shared.get_slots."""
+
+    def setUp(self):
+        self.tables = make_tables()
+        patcher = mock.patch.dict(shared.TABLE_OVERRIDES, self.tables, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def slots(self, items, query=None):
-        rds = FakeRds(slots=items)
-        return pd._doctor_slots(FakeConn(rds), 7, query or {})
+        for item in items:
+            self.tables["slot_state"].put_item(Item=item)
+        return pd._doctor_slots(None, 7, query or {})
 
     def row(self, slot_id="s", hours=30, **kw):
         kw.setdefault("capacity", 4)
         kw.setdefault("booked", 1)
         kw.setdefault("ctype", 1)
-        return slot_row(slot_id, doctor_id=7, hours_ahead=hours, **kw)
+        kw.setdefault("fee", "500.00")
+        return slot_item(slot_id, doctor_id=7, hours_ahead=hours, **kw)
 
-    def test_free_seats_and_current_fee(self):
+    def test_free_seats_and_fee(self):
         slot = self.slots([self.row()])["slots"][0]
         self.assertEqual((slot["capacity"], slot["booked_count"], slot["free_seats"]), (4, 1, 3))
         self.assertEqual(slot["status"], "AVAILABLE")
@@ -269,8 +282,12 @@ class SlotAvailabilityTests(unittest.TestCase):
         self.assertEqual(result["count"], 0)
 
     def test_consultation_type_filter(self):
-        result = self.slots([self.row("a", ctype=1), self.row("b", ctype=2)], {"consultationTypeId": "2"})
+        result = self.slots([self.row("a", ctype=1), self.row("b", ctype=2, hours=31)], {"consultationTypeId": "2"})
         self.assertEqual([s["slot_id"] for s in result["slots"]], ["b"])
+
+    def test_other_doctors_slots_are_not_listed(self):
+        result = self.slots([self.row("mine"), slot_item("theirs", doctor_id=8, hours_ahead=30)])
+        self.assertEqual([s["slot_id"] for s in result["slots"]], ["mine"])
 
     def test_range_validation(self):
         today = datetime.now(timezone.utc).date()
@@ -294,9 +311,9 @@ class SlotAvailabilityTests(unittest.TestCase):
             self.slots([], {"from": ok.isoformat()})
 
     def test_patient_uses_the_same_slot_function_as_the_doctor(self):
-        with mock.patch.object(slot_store, "get_slots", return_value=[]) as get_slots:
+        with mock.patch.object(shared, "get_slots", return_value=[]) as get_slots:
             self.slots([])
-        self.assertEqual(get_slots.call_args.args[4], slot_store.VIEWER_PATIENT)
+        self.assertEqual(get_slots.call_args.args[3], shared.VIEWER_PATIENT)
 
 
 if __name__ == "__main__":

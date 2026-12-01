@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 for key, value in {
     "AWS_DEFAULT_REGION": "ap-south-1", "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test",
     "DB_HOST_PARAMETER": "h", "DB_PORT_PARAMETER": "p", "DB_NAME_PARAMETER": "n",
-    "DB_USERNAME_PARAMETER": "u", "DB_SECRET_ARN": "arn", "APPOINTMENTS_TABLE_NAME": "appointments", "ASSETS_BUCKET": "bucket",
+    "DB_USERNAME_PARAMETER": "u", "DB_SECRET_ARN": "arn", "ASSETS_BUCKET": "bucket",
     "JWT_SIGNING_SECRET_PARAMETER": "jwt", "REFRESH_TOKENS_TABLE": "rt", "ACCESS_TOKEN_TTL_PARAMETER": "a",
     "REFRESH_TOKEN_TTL_PARAMETER": "r", "BCRYPT_WORK_FACTOR_PARAMETER": "b",
 }.items():
@@ -40,8 +40,16 @@ def seed_rows(table):
 
 class SchemaTests(unittest.TestCase):
     def test_removed_tables_are_gone(self):
-        self.assertIn("refund_ledger", SCHEMA)  # reintroduced in Milestone 5
-        self.assertNotIn("doctor_profile_assets", SCHEMA)
+        for table in ("slots", "waitlist_entries", "waitlist_offers", "doctor_profile_assets"):
+            self.assertNotIn(f"CREATE TABLE IF NOT EXISTS {table} ", SCHEMA)
+
+    def test_rds_has_the_ten_er_tables_plus_the_refund_ledger(self):
+        import re
+        tables = sorted(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+) \(", SCHEMA))
+        self.assertEqual(tables, sorted(["appointments", "availability_patterns", "consultation_types", "doctor_blackouts",
+                                         "doctor_consultation_types", "doctors", "hospitals", "patients",
+                                         "refund_ledger", "specializations", "users"]))
+        self.assertRegex(table_sql("refund_ledger"), r"FOREIGN KEY \(appointment_id\)\s+REFERENCES appointments \(appointment_id\)")
 
     def test_sample_data_with_unique_ids_and_names(self):
         for table, expected in (("hospitals", 14), ("specializations", 18)):

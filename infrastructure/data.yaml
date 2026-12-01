@@ -146,68 +146,36 @@ Resources:
 
 
   # ------------------------------------------------------------
-  # DYNAMODB: APPOINTMENTS (Milestone 5)
-  # Appointments live in DynamoDB; slots live in RDS (the `slots` table).
-  # Partition key appointment_id (sequential number as text). Four indexes:
-  #   PatientIndex     (patient_id, start_time_utc)  a patient's appointments
-  #   DoctorIndex      (doctor_id,  start_time_utc)  a doctor's appointments
-  #   SlotIndex        (slot_id)                     every appointment of one slot
-  #   StatusStartIndex (status, start_time_utc)      scheduled jobs (reminders, no-shows)
-  # Items whose key starts with HOLD# enforce one active appointment per patient per slot;
-  # they have none of the index attributes, so they never appear in the indexes.
+  # DYNAMODB: SLOT STATE
+  # One item per bookable slot (slot_id = <doctor_id>#<consultation_type_id>#<UTC start>).
+  # Holds availability and the booking counter: a booking takes a seat with ONE
+  # conditional update (status = AVAILABLE AND booked_count < capacity), so a slot can
+  # never be overbooked. Appointments themselves are rows in the RDS appointments table.
+  # GSI DoctorDateIndex (doctor_id, slot_date): a doctor's slots by local date.
+  # start_at_utc / end_at_utc / timezone_name repeat start_time_utc / end_time_utc / timezone.
   # ------------------------------------------------------------
 
-  AppointmentsTable:
+  SlotStateTable:
     Type: AWS::DynamoDB::Table
     Properties:
-      TableName: !Sub "medislot-${EnvironmentName}-appointments"
+      TableName: !Sub "medislot-${EnvironmentName}-slot-state"
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
-        - AttributeName: appointment_id
-          AttributeType: S
-        - AttributeName: patient_id
+        - AttributeName: slot_id
           AttributeType: S
         - AttributeName: doctor_id
           AttributeType: S
-        - AttributeName: slot_id
-          AttributeType: S
-        - AttributeName: start_time_utc
-          AttributeType: S
-        - AttributeName: status
+        - AttributeName: slot_date
           AttributeType: S
       KeySchema:
-        - AttributeName: appointment_id
+        - AttributeName: slot_id
           KeyType: HASH
       GlobalSecondaryIndexes:
-        - IndexName: PatientIndex
-          KeySchema:
-            - AttributeName: patient_id
-              KeyType: HASH
-            - AttributeName: start_time_utc
-              KeyType: RANGE
-          Projection:
-            ProjectionType: ALL
-        - IndexName: DoctorIndex
+        - IndexName: DoctorDateIndex
           KeySchema:
             - AttributeName: doctor_id
               KeyType: HASH
-            - AttributeName: start_time_utc
-              KeyType: RANGE
-          Projection:
-            ProjectionType: ALL
-        - IndexName: SlotIndex
-          KeySchema:
-            - AttributeName: slot_id
-              KeyType: HASH
-          Projection:
-            ProjectionType: ALL
-        # Milestone 6: the reminder dispatcher and the no-show sweeper read appointments
-        # by status and start time (e.g. CONFIRMED starting within the next 24 hours).
-        - IndexName: StatusStartIndex
-          KeySchema:
-            - AttributeName: status
-              KeyType: HASH
-            - AttributeName: start_time_utc
+            - AttributeName: slot_date
               KeyType: RANGE
           Projection:
             ProjectionType: ALL
@@ -222,10 +190,12 @@ Resources:
           Value: MediSlot
 
   # ------------------------------------------------------------
-  # DYNAMODB: BOOKING IDEMPOTENCY (Milestone 5)
-  # One item per Idempotency-Key (patient_id#key). The first request stores
-  # IN_PROGRESS, then the final response; a replay returns that response and never
-  # books again. expires_at is Unix epoch seconds for DynamoDB TTL (24 hours).
+  # DYNAMODB: IDEMPOTENCY
+  # A retried request returns the first result: one item per user and request key
+  # (idempotency_key_hash = SHA-256 of the client's Idempotency-Key). Booking stores
+  # IN_PROGRESS, then COMPLETED with response_snapshot. Completed reschedules are
+  # recorded here too (status RESCHEDULED, no TTL); they count towards the reschedule limit.
+  # expires_at is Unix epoch seconds for DynamoDB TTL (24 hours for bookings).
   # ------------------------------------------------------------
 
   IdempotencyTable:
@@ -234,11 +204,15 @@ Resources:
       TableName: !Sub "medislot-${EnvironmentName}-idempotency"
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
-        - AttributeName: idempotency_key
+        - AttributeName: user_id
+          AttributeType: S
+        - AttributeName: idempotency_key_hash
           AttributeType: S
       KeySchema:
-        - AttributeName: idempotency_key
+        - AttributeName: user_id
           KeyType: HASH
+        - AttributeName: idempotency_key_hash
+          KeyType: RANGE
       TimeToLiveSpecification:
         AttributeName: expires_at
         Enabled: true
@@ -253,24 +227,145 @@ Resources:
           Value: MediSlot
 
   # ------------------------------------------------------------
-  # DYNAMODB: NOTIFICATION DISPATCH LOG (Milestone 6)
-  # One item per notification (dispatch_id = business event + recipient). The
-  # notification Lambdas claim the id with a conditional put before publishing to
-  # SNS, so every notification is sent exactly once even if a dispatcher runs twice
-  # or SQS delivers an event twice. Items expire via TTL after 30 days.
+  # DYNAMODB: WAITLISTS
+  # Ordered queue of patients per slot. queue_key = <created_at>#<waitlist_id> sorts the
+  # line by join time. queue_slot = <slot_id>#WAITING exists only while the entry is
+  # WAITING, so GSI1 WaitingQueueIndex is a sparse index of the live line.
+  # GSI2 PatientWaitlistIndex (patient_id, queue_key): a patient's waitlists.
   # ------------------------------------------------------------
 
-  NotificationDispatchLogTable:
+  WaitlistsTable:
     Type: AWS::DynamoDB::Table
     Properties:
-      TableName: !Sub "medislot-${EnvironmentName}-notification-dispatch-log"
+      TableName: !Sub "medislot-${EnvironmentName}-waitlists"
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
-        - AttributeName: dispatch_id
+        - AttributeName: slot_id
+          AttributeType: S
+        - AttributeName: queue_key
+          AttributeType: S
+        - AttributeName: queue_slot
+          AttributeType: S
+        - AttributeName: patient_id
           AttributeType: S
       KeySchema:
-        - AttributeName: dispatch_id
+        - AttributeName: slot_id
           KeyType: HASH
+        - AttributeName: queue_key
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: WaitingQueueIndex
+          KeySchema:
+            - AttributeName: queue_slot
+              KeyType: HASH
+            - AttributeName: queue_key
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: PatientWaitlistIndex
+          KeySchema:
+            - AttributeName: patient_id
+              KeyType: HASH
+            - AttributeName: queue_key
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: MediSlot
+
+  # ------------------------------------------------------------
+  # DYNAMODB: OFFERS
+  # A temporary offer of a released seat to the next patient in a waitlist. While an
+  # offer is OFFERED its seat stays counted in the slot's booked_count, so nobody else
+  # can book it. GSI PatientOffersIndex (patient_id, created_at). TTL on expires_at
+  # removes old offers; expiry is also checked in code (the sweeper runs every minute).
+  # ------------------------------------------------------------
+
+  OffersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "medislot-${EnvironmentName}-offers"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: slot_id
+          AttributeType: S
+        - AttributeName: offer_id
+          AttributeType: S
+        - AttributeName: patient_id
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: slot_id
+          KeyType: HASH
+        - AttributeName: offer_id
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: PatientOffersIndex
+          KeySchema:
+            - AttributeName: patient_id
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: MediSlot
+
+  # ------------------------------------------------------------
+  # DYNAMODB: NOTIFICATION LOG
+  # Dispatch status and retries of every notification. event_id identifies the business
+  # event, dispatch_key = <recipient_id>#<channel>. A notification is claimed with a
+  # conditional write before it is published, so it is sent exactly once.
+  # GSI RetryQueueIndex (status, next_attempt_key = <next_attempt_epoch>#<dispatch_id>).
+  # Items expire via TTL (expires_at) after 30 days.
+  # ------------------------------------------------------------
+
+  NotificationLogTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "medislot-${EnvironmentName}-notification-log"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: event_id
+          AttributeType: S
+        - AttributeName: dispatch_key
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: next_attempt_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: event_id
+          KeyType: HASH
+        - AttributeName: dispatch_key
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: RetryQueueIndex
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: next_attempt_key
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
       TimeToLiveSpecification:
         AttributeName: expires_at
         Enabled: true
@@ -570,7 +665,7 @@ Resources:
       Name: !Sub /medislot/${EnvironmentName}/booking/max-conflict-retries
       Type: String
       Value: "6"
-      Description: How many times a booking retries a slot write that lost an optimistic-concurrency race
+      Description: How many times a booking retries a seat claim that lost a race on the slot-state item
       Tags:
         Project: MediSlot
         Environment: !Ref EnvironmentName
@@ -664,10 +759,20 @@ Outputs:
     Export:
       Name: !Sub "medislot-${EnvironmentName}-RefreshTokensTableName"
 
-  AppointmentsTableName:
-    Value: !Ref AppointmentsTable
+  SlotStateTableName:
+    Value: !Ref SlotStateTable
     Export:
-      Name: !Sub "medislot-${EnvironmentName}-AppointmentsTableName"
+      Name: !Sub "medislot-${EnvironmentName}-SlotStateTableName"
+
+  WaitlistsTableName:
+    Value: !Ref WaitlistsTable
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-WaitlistsTableName"
+
+  OffersTableName:
+    Value: !Ref OffersTable
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-OffersTableName"
 
   ReportsBucketName:
     Value: !Ref ReportsBucket
@@ -694,10 +799,10 @@ Outputs:
     Export:
       Name: !Sub "medislot-${EnvironmentName}-EventBusArn"
 
-  NotificationDispatchLogTableName:
-    Value: !Ref NotificationDispatchLogTable
+  NotificationLogTableName:
+    Value: !Ref NotificationLogTable
     Export:
-      Name: !Sub "medislot-${EnvironmentName}-NotificationDispatchLogTableName"
+      Name: !Sub "medislot-${EnvironmentName}-NotificationLogTableName"
 
   OperationsAlarmTopicArn:
     Value: !Ref OperationsAlarmTopic

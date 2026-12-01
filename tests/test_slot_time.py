@@ -6,8 +6,10 @@ from zoneinfo import ZoneInfo
 from unittest.mock import Mock
 
 sys.path.insert(0, "src/lambdas/shared")
+sys.path.insert(0, "tests")
 
-from slot_time import valid_local_time, put_if_absent
+import aws_stubs  # noqa: F401
+from medislot_shared import valid_local_time, put_if_absent
 
 
 class SlotTimezoneTests(unittest.TestCase):

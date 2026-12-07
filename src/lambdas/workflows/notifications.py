@@ -14,6 +14,7 @@ The eight notifications of the Frozen Rule Set
     AppointmentCancelled (by the doctor)   patient
     WaitlistOfferIssued                    patient
     WaitlistOfferExpired                   patient
+    WaitlistClosed                         patient (removed from the line: blackout day or slot cancelled)
     (plus WaitlistJoined                   patient, a confirmation that they are in line)
     Reminder 24 hours before               patient
     Reminder 2 hours before                patient
@@ -118,6 +119,8 @@ def notifications_for(detail_type, detail):
         return [(f"OFFER_ISSUED#{detail['offer_id']}", "WAITLIST_OFFER_ISSUED", "PATIENT", patient)]
     if detail_type == "WaitlistOfferExpired":
         return [(f"OFFER_EXPIRED#{detail['offer_id']}", "WAITLIST_OFFER_EXPIRED", "PATIENT", patient)]
+    if detail_type == "WaitlistClosed":
+        return [(f"WAITLIST_CLOSED#{detail['entry_id']}", "WAITLIST_CLOSED", "PATIENT", patient)]
     return []
 
 
@@ -156,6 +159,10 @@ TEMPLATES = {
         "Your held seat has expired", None,
         "The seat we were holding for you was not confirmed in time, so it has been offered to the next "
         "patient in line.", None),
+    "WAITLIST_CLOSED": (
+        "You have been removed from a waitlist", None,
+        "The doctor has cancelled the appointment slot you were waiting for, so its waitlist has been closed "
+        "and you have been removed from it.", None),
     "REMINDER_24H": (
         "Reminder: your appointment is tomorrow", None,
         "This is a friendly reminder that your appointment starts in about 24 hours.", None),
@@ -175,6 +182,8 @@ NEXT_STEPS = {
     "WAITLIST_OFFER_ISSUED": ("To confirm, open Waitlists in the patient portal and choose Accept before the hold expires. "
                               "If you do not accept in time, the seat passes to the next patient in line."),
     "WAITLIST_OFFER_EXPIRED": "You can join another waitlist or book a different time in the patient portal.",
+    "WAITLIST_CLOSED": ("You have not been charged. You can book a different time with the same doctor, or join "
+                        "another waitlist, in the patient portal."),
     "REMINDER_24H": "If you can no longer attend, please cancel from My Appointments so the seat can go to someone else.",
     "REMINDER_2H": "Please plan to arrive 10 minutes early.",
 }
@@ -252,6 +261,15 @@ def compose_email(event_type, recipient_role, recipient_id, detail, appointment=
     intro = doctor_intro if to_doctor else patient_intro
     if event_type == "APPOINTMENT_BOOKED" and not to_doctor and pick("booked_via") == "WAITLIST_OFFER":
         intro = "You accepted the seat that was held for you, and your appointment is now confirmed."
+    blackout = detail.get("reason") == shared.CLOSE_REASON_BLACKOUT
+    if event_type == "APPOINTMENT_CANCELLED_BY_DOCTOR" and blackout:
+        intro = ("We are sorry: your doctor has marked the day of your appointment as unavailable (a blackout day), "
+                 "so the appointment below has been cancelled. You will receive a full refund.")
+    if event_type == "WAITLIST_CLOSED":
+        intro = ("The doctor has marked the day of the slot you were waiting for as unavailable (a blackout day), "
+                 "so the slot has been cancelled and you have been removed from its waitlist." if blackout else intro)
+        if detail.get("had_offer"):
+            intro += " The seat that was being held for you has been released as well."
     lines = ["Dear Doctor," if to_doctor else "Dear Patient,", "", intro, ""]
     if rows:
         lines += ["Appointment details", "-" * 19] + [f"  {label + ':':<{width}}{value}" for label, value in rows] + [""]

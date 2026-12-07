@@ -162,7 +162,7 @@ small.note{display:block;margin-top:4px;color:var(--muted)}
 <div class="section-head"><div><h2 id="slotsTitle">Slot browser</h2><p id="slotsSubtitle">Pick a doctor from the search results to see their available slots.</p></div></div>
 <div id="slotsEmpty" class="empty">No doctor selected yet. <button class="btn small" type="button" data-go="search">Find a doctor</button></div>
 <div id="slotsBody" class="hidden">
-<div class="hint">Pick a slot and press Book. Each booking takes one seat. Cancelling later refunds part of the fee depending on how much notice you give.</div>
+<div class="hint">Pick a slot and press Book. Each booking takes one seat. Cancelling later refunds part of the fee depending on how much notice you give. If other patients are on the waitlist for your slot, you can only cancel at least 3 hours before the start.</div>
 <div class="card"><div class="filters">
 <div class="field"><label for="slotType">Consultation type</label><select id="slotType"><option value="">All types</option></select></div>
 <div class="field"><label for="slotFrom">Starting from</label><input id="slotFrom" type="date" aria-describedby="slotFromHint"><small class="note" id="slotFromHint">Earlier dates are not available.</small></div>
@@ -414,6 +414,7 @@ async function cancelAppointment(id,btn){
   btn.disabled=true;
   try{
     const a=(await api('/appointments/'+id)).appointment;const p=a.cancellation_preview;
+    if(p&&p.cancellable===false){toast(p.message||'This appointment can no longer be cancelled.');btn.disabled=false;return}
     const msg=p?`Cancel this appointment?\n\nYou will be refunded ${money(p.refund_amount)} (${p.refund_percent}% of ${money(a.fee)}).`:'Cancel this appointment?';
     if(!confirm(msg)){btn.disabled=false;return}
     const r=await api(`/appointments/${id}/cancel`,'POST',{});

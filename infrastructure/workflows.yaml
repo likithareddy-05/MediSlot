@@ -232,6 +232,7 @@ Resources:
           - WaitlistJoined
           - WaitlistOfferIssued
           - WaitlistOfferExpired
+          - WaitlistClosed
       State: ENABLED
       Targets:
         - Id: NotificationQueue

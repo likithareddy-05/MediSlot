@@ -37,6 +37,13 @@ Order of the steps of a booking
   -> claim seat (DynamoDB) -> insert appointment (RDS) -> commit -> re-check the slot -> event.
   If the appointment cannot be saved the seat is given back.
 
+Cancellation cut-off when patients are waiting: if anyone is WAITING on the slot's waitlist, the
+booked patient may cancel only up to WAITLIST_CANCEL_CUTOFF_HOURS (default 3, optional SSM
+parameter) before the start, so the first patient in line has time to accept the freed seat. A
+later cancel is answered 409 CANCEL_CUTOFF_WAITLIST. Without a waitlist the usual rules apply.
+Right after a cancel the freed seat is offered to the first patient in line (and they are e-mailed
+through the WaitlistOfferIssued event); the SlotSeatFreed event is still sent as the safety net.
+
 Cancellation: inside ONE RDS transaction the appointment moves CONFIRMED -> CANCELLED_BY_PATIENT and
 its refund_ledger row is written, then the seat is given back in DynamoDB, then the transaction commits. If giving the seat back
 fails, the transaction is rolled back and the appointment stays CONFIRMED, so the cancel can
@@ -49,7 +56,7 @@ import random
 import re
 import time
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote
 from time import monotonic as _monotonic
 
@@ -61,6 +68,7 @@ from medislot_shared import ApiError, json_body, log_event, logger, response
 
 DEFAULT_MAX_UPCOMING_PER_DOCTOR = 3
 DEFAULT_MAX_CONFLICT_RETRIES = 6
+DEFAULT_WAITLIST_CANCEL_CUTOFF_HOURS = 3
 BACKOFF_BASE_SECONDS = 0.02
 BACKOFF_CAP_SECONDS = 0.4
 DEFAULT_PAGE_SIZE = 10
@@ -93,6 +101,21 @@ def _max_upcoming_per_doctor():
 
 def _max_conflict_retries():
     return shared.int_setting("MAX_RETRIES_PARAMETER", DEFAULT_MAX_CONFLICT_RETRIES)
+
+
+def _waitlist_cancel_cutoff_hours():
+    return shared.int_setting("WAITLIST_CANCEL_CUTOFF_HOURS_PARAMETER", DEFAULT_WAITLIST_CANCEL_CUTOFF_HOURS)
+
+
+def _waitlist_cutoff_problem(row, now):
+    """(code, message) when patients are waiting and the cut-off before the start has passed, else None."""
+    hours = _waitlist_cancel_cutoff_hours()
+    start = shared.parse_instant(row["scheduled_start_utc"])
+    if start - now >= timedelta(hours=hours) or not shared.patients_waiting(row["slot_id"]):
+        return None
+    return ("CANCEL_CUTOFF_WAITLIST",
+            f"Other patients are on the waitlist for this slot, so it can only be cancelled at least {hours} hours "
+            "before the start. Please attend the appointment.")
 
 
 def _rollback_quietly(conn):
@@ -158,8 +181,12 @@ def _cancellation_preview(cursor, row):
     start = shared.parse_instant(row["scheduled_start_utc"])
     if row["status"] != shared.CONFIRMED or start <= now:
         return None
+    blocked = _waitlist_cutoff_problem(row, now)
+    if blocked:
+        return {"cancellable": False, "code": blocked[0], "message": blocked[1],
+                "cutoff_hours": _waitlist_cancel_cutoff_hours()}
     result = shared.calculate_refund(shared.appointment_fee(cursor, row), start, now, shared.refund_policy())
-    return {"tier": result.tier, "refund_percent": float(result.percent), "refund_amount": float(result.refund_amount),
+    return {"cancellable": True, "tier": result.tier, "refund_percent": float(result.percent), "refund_amount": float(result.refund_amount),
             "deduction": float(result.deduction_amount), "hours_before_start": float(result.hours_before_start)}
 
 
@@ -364,6 +391,9 @@ def cancel(patient_id, appointment_id):
             now = _utcnow()
             if shared.parse_instant(row["scheduled_start_utc"]) <= now:
                 raise ApiError(409, "ALREADY_STARTED", "This appointment has already started and cannot be cancelled.")
+            blocked = _waitlist_cutoff_problem(row, now)
+            if blocked:
+                raise ApiError(409, *blocked)
             policy = shared.refund_policy()
             result = shared.calculate_refund(shared.appointment_fee(cur, row), shared.parse_instant(row["scheduled_start_utc"]),
                                              now, policy)
@@ -384,10 +414,28 @@ def cancel(patient_id, appointment_id):
     shared.publish_event("AppointmentCancelled", {**shared.event_detail(row, slot), "cancelled_by": "PATIENT",
                                                   "refund": shared.refund_summary(result, policy["currency"])})
     shared.publish_seat_freed(slot_after, appointment_id)
+    offers = _offer_freed_seat(slot_after)
     shared.emit_metric("CancellationsByTier", 1, Tier=result.tier)
     log_event("appointment_cancelled", patient_id=patient_id, appointment_id=appointment_id, tier=result.tier,
-              refund_percent=float(result.percent), seat_released=slot_after is not None)
+              refund_percent=float(result.percent), seat_released=slot_after is not None,
+              waitlist_offers_issued=len(offers))
     return response(200, {"message": "Appointment cancelled", "appointment": shared.appointment_view(row, slot)})
+
+
+def _offer_freed_seat(slot_after):
+    """Offer the freed seat to the first patient in line now (they get the WaitlistOfferIssued e-mail).
+
+    Best effort: the cancel has already succeeded. If this fails, the SlotSeatFreed worker and
+    the expiry sweeper offer the seat a moment later; both are idempotent, so nothing is offered twice.
+    """
+    if slot_after is None or slot_after["status"] != shared.SLOT_AVAILABLE:
+        return []
+    try:
+        return waitlist_domain.promote_slot(slot_after["slot_id"])
+    except Exception as exc:
+        logger.warning(json.dumps({"event": "waitlist_offer_after_cancel_deferred", "slot_id": slot_after["slot_id"],
+                                   "error_type": type(exc).__name__}))
+        return []
 
 
 # ---------------------------------------------------------------------------

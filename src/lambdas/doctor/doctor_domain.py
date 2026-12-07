@@ -312,9 +312,11 @@ def _as_utc_naive(value, end_of_day):
     return parsed
 
 
-def _publish_doctor_cancel(row, slot, result):
-    publish_event("AppointmentCancelled", {**shared.event_detail(row, slot), "cancelled_by": "DOCTOR",
-                                           "refund": shared.refund_summary(result)})
+def _publish_doctor_cancel(row, slot, result, reason=None):
+    detail = {**shared.event_detail(row, slot), "cancelled_by": "DOCTOR", "refund": shared.refund_summary(result)}
+    if reason:
+        detail["reason"] = reason  # e.g. DOCTOR_BLACKOUT: the e-mail says the doctor is unavailable that day
+    publish_event("AppointmentCancelled", detail)
     emit_metric("CancellationsByTier", 1, Tier=result.tier)
 
 
@@ -343,21 +345,50 @@ def _cancel_slot(conn, cursor, doctor_id, slot_id):
     if datetime.fromisoformat(slot["end_time_utc"].replace("Z", "+00:00")) <= datetime.now(timezone.utc):
         raise ValueError("This slot has already ended and can no longer be cancelled.")
 
-    cancelled = _cancel_slot_appointments(conn, cursor, doctor_id, slot_id)
+    cancelled = _cancel_slot_appointments(conn, cursor, doctor_id, slot_id, shared.CLOSE_REASON_SLOT_CANCELLED)
     _log_event("slot_cancelled", doctor_id=doctor_id, slot_id=slot_id, affected_appointments=cancelled)
     return response(200,{"message":"Slot cancelled", "slot_id":slot_id, "affected_appointments":cancelled,
                          "refunded_in_full":cancelled})
 
 
-def _cancel_slot_appointments(conn, cursor, doctor_id, slot_id):
+def _doctor_display_name(cursor, doctor_id):
+    """'First Last' of the doctor for the e-mails, or None (the e-mail is still sent without it)."""
+    try:
+        cursor.execute("SELECT first_name, last_name FROM doctors WHERE user_id=%s", (doctor_id,))
+        row = cursor.fetchone() or {}
+        return " ".join(x for x in (row.get("first_name"), row.get("last_name")) if x) or None
+    except Exception as exc:
+        _log_event("doctor_name_lookup_failed", logging.WARNING, doctor_id=doctor_id, error_type=type(exc).__name__)
+        return None
+
+
+def _end_waitlist(cursor, doctor_id, slot_id, reason, slot=None):
+    """Remove everyone from a slot's waitlist (live held seats included) and tell each of them. Returns how many.
+
+    Only entries closed by this call are notified, so repeating it sends nothing twice.
+    """
+    closed = shared.close_waitlist(slot_id, datetime.now(timezone.utc))
+    if closed:
+        shared.publish_waitlist_closed(closed, slot or shared.get_slot(slot_id), reason,
+                                       _doctor_display_name(cursor, doctor_id))
+        _log_event("waitlist_closed_by_doctor", doctor_id=doctor_id, slot_id=slot_id, reason=reason,
+                   patients_removed=len(closed))
+    return len(closed)
+
+
+def _cancel_slot_appointments(conn, cursor, doctor_id, slot_id, reason=shared.CLOSE_REASON_SLOT_CANCELLED, stats=None):
     """Close a slot, end its waitlist and cancel (and fully refund) everyone in it. Returns how many.
 
-    Shared by "Cancel slot" and by adding a blackout date. Repeating it is harmless.
+    Shared by "Cancel slot" and by adding a blackout date. Repeating it is harmless. Every
+    patient removed from the waitlist gets a WaitlistClosed e-mail and every booked patient an
+    AppointmentCancelled (by the doctor) e-mail, both carrying `reason`.
     """
     shared.close_slot(slot_id)
-    # Nobody can be promoted into a closed slot: end its waitlist and live offers.
-    shared.close_waitlist(slot_id, datetime.now(timezone.utc))
     slot = shared.get_slot(slot_id)
+    # Nobody can be promoted into a closed slot: end its waitlist and live offers, and tell those patients.
+    removed = _end_waitlist(cursor, doctor_id, slot_id, reason, slot)
+    if stats is not None:
+        stats["waitlist_removed"] = removed
     rows = shared.appointments_for_slot(cursor, slot_id, (shared.CONFIRMED,))
     cancelled = []
     for row in rows:
@@ -365,7 +396,7 @@ def _cancel_slot_appointments(conn, cursor, doctor_id, slot_id):
             cancelled.append((row, _refund_in_full(cursor, row)))
     conn.commit()
     for row, result in cancelled:
-        _publish_doctor_cancel({**row, "status": shared.CANCELLED_BY_DOCTOR}, slot, result)
+        _publish_doctor_cancel({**row, "status": shared.CANCELLED_BY_DOCTOR}, slot, result, reason)
     return len(cancelled)
 
 
@@ -902,22 +933,34 @@ def _handle_api(event, context):
                 conn.commit()
                 # The day is now closed. Slots nobody booked are deleted; slots that hold patients are
                 # cancelled and every patient is refunded in full (same rules as "Cancel slot").
+                # Waitlists end first: a slot about to be deleted may still have patients in line,
+                # and each of them is removed and told so (booked slots do the same below).
+                now_text = shared.now_iso()
+                waitlist_removed = 0
+                for day_slot in shared.slots_on_day(doctor_id, blackout_date):
+                    if day_slot["end_time_utc"] > now_text and day_slot["booked_count"] == 0:
+                        waitlist_removed += _end_waitlist(cur, doctor_id, day_slot["slot_id"],
+                                                          shared.CLOSE_REASON_BLACKOUT, day_slot)
                 deleted = shared.delete_empty_slots_on_day(doctor_id, blackout_date)
                 booked = shared.booked_slots_on_day(doctor_id, blackout_date)
-                now_text = shared.now_iso()
                 slots_cancelled = appointments_cancelled = 0
                 for slot_id, end_utc in booked:
                     if end_utc <= now_text:
                         continue  # already over: it stays as history
-                    appointments_cancelled += _cancel_slot_appointments(conn, cur, doctor_id, slot_id)
+                    stats = {}
+                    appointments_cancelled += _cancel_slot_appointments(conn, cur, doctor_id, slot_id,
+                                                                        shared.CLOSE_REASON_BLACKOUT, stats)
+                    waitlist_removed += stats.get("waitlist_removed", 0)
                     slots_cancelled += 1
                 _log_event("blackout_created", logging.WARNING if slots_cancelled else logging.INFO,
                            doctor_id=doctor_id, blackout_id=blackout_id,
                            blackout_date=blackout_date.isoformat(), slots_deleted=deleted,
-                           slots_cancelled=slots_cancelled, appointments_cancelled=appointments_cancelled)
+                           slots_cancelled=slots_cancelled, appointments_cancelled=appointments_cancelled,
+                           waitlist_patients_removed=waitlist_removed)
                 return response(201,{"message":"Blackout date created","blackout_id":blackout_id,
                     "slots_deleted":deleted,"slots_cancelled":slots_cancelled,
-                    "appointments_cancelled":appointments_cancelled})
+                    "appointments_cancelled":appointments_cancelled,
+                    "waitlist_patients_removed":waitlist_removed})
             match = re.fullmatch(r"/blackouts/(\d+)",path)
             if match and method == "DELETE":
                 cur.execute("DELETE FROM doctor_blackouts WHERE blackout_id=%s AND doctor_id=%s",(int(match.group(1)),doctor_id))

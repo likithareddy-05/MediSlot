@@ -1243,12 +1243,46 @@ def pass_seat_on(slot_id, now, hold_minutes):
 
 
 def close_waitlist(slot_id, now):
-    """The slot was cancelled or has started: cancel its live offers and close its line."""
+    """The slot was cancelled or has started: cancel its live offers and close its line.
+
+    Returns the entries closed by THIS call (each with its status before closing, so the caller
+    can tell a patient who only waited from one whose held seat was taken away). A second call
+    closes nothing and returns [], so notifications built from the result are sent only once.
+    """
     for offer in live_offers(slot_id):
         resolve_offer(slot_id, offer["offer_id"], OFFER_CANCELLED, now)
+    closed = []
     for entry in waitlist_entries(slot_id):
-        if entry.get("status") in ACTIVE_ENTRY_STATUSES:
-            set_entry_status(entry, CLOSED, entry["status"])
+        if entry.get("status") in ACTIVE_ENTRY_STATUSES and set_entry_status(entry, CLOSED, entry["status"]):
+            closed.append(entry)
+    return closed
+
+
+# Why a waitlist was ended by the doctor (carried by the WaitlistClosed event and the e-mail).
+CLOSE_REASON_BLACKOUT, CLOSE_REASON_SLOT_CANCELLED = "DOCTOR_BLACKOUT", "SLOT_CANCELLED"
+
+
+def publish_waitlist_closed(entries, slot, reason, doctor_name=None):
+    """One WaitlistClosed event per removed patient, so each is told they are no longer in line."""
+    if not entries:
+        return 0
+    context = {k: v for k, v in {
+        "slot_id": (slot or {}).get("slot_id") or entries[0]["slot_id"], "doctor_id": (slot or {}).get("doctor_id"),
+        "doctor_name": doctor_name, "consultation_name": (slot or {}).get("consultation_name"),
+        "fee": (slot or {}).get("fee"), "timezone": (slot or {}).get("timezone"),
+        "start_time_utc": (slot or {}).get("start_time_utc"), "end_time_utc": (slot or {}).get("end_time_utc"),
+    }.items() if v is not None}
+    for entry in entries:
+        publish_event("WaitlistClosed", {**context, "entry_id": int(entry["waitlist_id"]),
+                                         "patient_id": int(entry["patient_id"]), "reason": reason,
+                                         "had_offer": entry.get("status") == OFFERED})
+    emit_metric("WaitlistEntriesClosed", len(entries), Reason=reason)
+    return len(entries)
+
+
+def slots_on_day(doctor_id, day):
+    """Every slot of a doctor on one local date (any status), as slot views."""
+    return [slot_view(item) for item in _doctor_slot_items(doctor_id, day, day)]
 
 
 def patients_waiting(slot_id):

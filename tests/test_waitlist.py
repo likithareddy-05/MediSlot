@@ -183,7 +183,9 @@ class OfferTests(WaitlistHarness):
 
     def test_lost_event_is_caught_by_the_sweeper(self):
         self.join(202)
-        self.call("POST", f"/appointments/{self.holder}/cancel", 201, {})  # SlotSeatFreed never processed
+        # The immediate offer after the cancel fails and the SlotSeatFreed event is never processed.
+        with mock.patch.object(wd, "promote_slot", side_effect=RuntimeError("down")):
+            self.assertEqual(self.call("POST", f"/appointments/{self.holder}/cancel", 201, {})[0], 200)
         self.assertEqual(self.live(), [])
         wd.sweep()
         self.assertEqual([o["patient_id"] for o in self.live()], ["202"])

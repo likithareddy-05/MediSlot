@@ -265,9 +265,12 @@ def bff_logout():
         except requests.RequestException:
             app.logger.exception("Logout API request failed")
     session.clear()
-    response = jsonify({"message": "Logged out"})
-    response.delete_cookie(app.config["SESSION_COOKIE_NAME"])
-    return response
+    # Start a fresh anonymous session with a NEW CSRF token and hand it to the page, so the
+    # user can sign in again straight away without reloading. (Deleting the cookie here used
+    # to leave the page holding a CSRF token the server no longer knew, and the next sign-in
+    # was rejected with "Your session expired. Refresh the page and try again.")
+    session["csrf_token"] = secrets.token_urlsafe(32)
+    return jsonify({"message": "Logged out", "csrf_token": session["csrf_token"]})
 
 
 def _local_doctor_path(api_path):

@@ -584,7 +584,8 @@ $('#registerForm').addEventListener('submit',async e=>{
     $('#loginError').textContent='Registration successful! Please sign in with your new account.';$('#loginEmail').value=payload.email;$('#loginPassword').value='';
   }catch(err){$('#registerError').textContent=err.message}finally{button.disabled=false}
 });
-$('#logoutButton').addEventListener('click',async()=>{try{await fetch('/bff/logout',{method:'POST',credentials:'same-origin',headers:{'X-CSRF-Token':state.csrf}})}finally{resetState();showLogin('You have been signed out.')}});
+async function refreshCsrf(){try{const r=await fetch('/bff/session',{credentials:'same-origin'});const d=await r.json();state.csrf=d.csrf_token||''}catch{state.csrf=''}}
+$('#logoutButton').addEventListener('click',async()=>{try{await fetch('/bff/logout',{method:'POST',credentials:'same-origin',headers:{'X-CSRF-Token':state.csrf}})}finally{await refreshCsrf();resetState();showLogin('You have been signed out.')}});
 initialise();
 })();
 </script><script>

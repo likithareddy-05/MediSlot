@@ -1,0 +1,815 @@
+
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  MediSlot development data stack:
+  private RDS MySQL, DynamoDB tables, and private S3 buckets.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - test
+      - prod
+    Description: Environment name used for resource naming.
+
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: Optional e-mail address subscribed to the operations alarm topic (alarms and budget alerts).
+
+  DatabaseBackupRetentionDays:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 35
+    Description: >-
+      Days of automated RDS backups (point-in-time restore window). AWS free-tier / free-plan
+      accounts allow at most 1; on a paid account set 7 (repository variable DB_BACKUP_RETENTION_DAYS).
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
+Resources:
+
+  # ------------------------------------------------------------
+  # RDS NETWORKING
+  # ------------------------------------------------------------
+
+  MediSlotDBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: !Sub "MediSlot ${EnvironmentName} private DB subnets"
+      SubnetIds:
+        - Fn::ImportValue:
+            !Sub "medislot-${EnvironmentName}-PrivateSubnetAId"
+        - Fn::ImportValue:
+            !Sub "medislot-${EnvironmentName}-PrivateSubnetBId"
+      Tags:
+        - Key: Name
+          Value: !Sub "medislot-${EnvironmentName}-db-subnet-group"
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: MediSlot
+
+  # ------------------------------------------------------------
+  # RDS MYSQL
+  # ------------------------------------------------------------
+
+  MediSlotDatabase:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub "medislot-${EnvironmentName}-mysql"
+      Engine: mysql
+      DBInstanceClass: db.t3.micro
+      AllocatedStorage: 20
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: medislot
+      MasterUsername: medislotadmin
+      ManageMasterUserPassword: true
+      DBSubnetGroupName: !Ref MediSlotDBSubnetGroup
+      VPCSecurityGroups:
+        - Fn::ImportValue:
+            !Sub "medislot-${EnvironmentName}-RDSSecurityGroupId"
+      PubliclyAccessible: false
+      MultiAZ: false
+      # Milestone 7: automated backups = point-in-time restore of the database to any second
+      # inside the retention window (used by the DR drill). 1 day is the free-tier maximum.
+      BackupRetentionPeriod: !Ref DatabaseBackupRetentionDays
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+      DeletionProtection: false
+      Tags:
+        - Key: Name
+          Value: !Sub "medislot-${EnvironmentName}-mysql"
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: MediSlot
+
+  # ------------------------------------------------------------
+  # DYNAMODB: REFRESH TOKENS
+  # One user can have multiple active sessions.
+  # Store a hash/identifier of the opaque refresh token, not the
+  # raw token. expires_at is Unix epoch seconds for DynamoDB TTL.
+  # ------------------------------------------------------------
+
+  
+  RefreshTokensTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "medislot-${EnvironmentName}-refresh-tokens"
+      BillingMode: PAY_PER_REQUEST
+
+      AttributeDefinitions:
+        - AttributeName: user_id
+          AttributeType: S
+        - AttributeName: token_id
+          AttributeType: S
+        - AttributeName: token_hash
+          AttributeType: S
+
+      KeySchema:
+        - AttributeName: user_id
+          KeyType: HASH
+        - AttributeName: token_id
+          KeyType: RANGE
+
+      GlobalSecondaryIndexes:
+        - IndexName: RefreshTokenHashIndex
+          KeySchema:
+            - AttributeName: token_hash
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+
+      SSESpecification:
+        SSEEnabled: true
+
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: MediSlot
+
+
+  # ------------------------------------------------------------
+  # DYNAMODB: SLOT STATE
+  # One item per bookable slot (slot_id = <doctor_id>#<consultation_type_id>#<UTC start>).
+  # Holds availability and the booking counter: a booking takes a seat with ONE
+  # conditional update (status = AVAILABLE AND booked_count < capacity), so a slot can
+  # never be overbooked. Appointments themselves are rows in the RDS appointments table.
+  # GSI DoctorDateIndex (doctor_id, slot_date): a doctor's slots by local date.
+  # start_at_utc / end_at_utc / timezone_name repeat start_time_utc / end_time_utc / timezone.
+  # ------------------------------------------------------------
+
+  SlotStateTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "medislot-${EnvironmentName}-slot-state"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: slot_id
+          AttributeType: S
+        - AttributeName: doctor_id
+          AttributeType: S
+        - AttributeName: slot_date
+          AttributeType: S
+      KeySchema:
+        - AttributeName: slot_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: DoctorDateIndex
+          KeySchema:
+            - AttributeName: doctor_id
+              KeyType: HASH
+            - AttributeName: slot_date
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: MediSlot
+
+  # ------------------------------------------------------------
+  # DYNAMODB: IDEMPOTENCY
+  # A retried request returns the first result: one item per user and request key
+  # (idempotency_key_hash = SHA-256 of the client's Idempotency-Key). Booking stores
+  # IN_PROGRESS, then COMPLETED with response_snapshot. Completed reschedules are
+  # recorded here too (status RESCHEDULED, no TTL); they count towards the reschedule limit.
+  # expires_at is Unix epoch seconds for DynamoDB TTL (24 hours for bookings).
+  # ------------------------------------------------------------
+
+  IdempotencyTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "medislot-${EnvironmentName}-idempotency"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: user_id
+          AttributeType: S
+        - AttributeName: idempotency_key_hash
+          AttributeType: S
+      KeySchema:
+        - AttributeName: user_id
+          KeyType: HASH
+        - AttributeName: idempotency_key_hash
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: MediSlot
+
+  # ------------------------------------------------------------
+  # DYNAMODB: WAITLISTS
+  # Ordered queue of patients per slot. queue_key = <created_at>#<waitlist_id> sorts the
+  # line by join time. queue_slot = <slot_id>#WAITING exists only while the entry is
+  # WAITING, so GSI1 WaitingQueueIndex is a sparse index of the live line.
+  # GSI2 PatientWaitlistIndex (patient_id, queue_key): a patient's waitlists.
+  # ------------------------------------------------------------
+
+  WaitlistsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "medislot-${EnvironmentName}-waitlists"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: slot_id
+          AttributeType: S
+        - AttributeName: queue_key
+          AttributeType: S
+        - AttributeName: queue_slot
+          AttributeType: S
+        - AttributeName: patient_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: slot_id
+          KeyType: HASH
+        - AttributeName: queue_key
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: WaitingQueueIndex
+          KeySchema:
+            - AttributeName: queue_slot
+              KeyType: HASH
+            - AttributeName: queue_key
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: PatientWaitlistIndex
+          KeySchema:
+            - AttributeName: patient_id
+              KeyType: HASH
+            - AttributeName: queue_key
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: MediSlot
+
+  # ------------------------------------------------------------
+  # DYNAMODB: OFFERS
+  # A temporary offer of a released seat to the next patient in a waitlist. While an
+  # offer is OFFERED its seat stays counted in the slot's booked_count, so nobody else
+  # can book it. GSI PatientOffersIndex (patient_id, created_at). TTL on expires_at
+  # removes old offers; expiry is also checked in code (the sweeper runs every minute).
+  # ------------------------------------------------------------
+
+  OffersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "medislot-${EnvironmentName}-offers"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: slot_id
+          AttributeType: S
+        - AttributeName: offer_id
+          AttributeType: S
+        - AttributeName: patient_id
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: slot_id
+          KeyType: HASH
+        - AttributeName: offer_id
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: PatientOffersIndex
+          KeySchema:
+            - AttributeName: patient_id
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: MediSlot
+
+  # ------------------------------------------------------------
+  # DYNAMODB: NOTIFICATION LOG
+  # Dispatch status and retries of every notification. event_id identifies the business
+  # event, dispatch_key = <recipient_id>#<channel>. A notification is claimed with a
+  # conditional write before it is published, so it is sent exactly once.
+  # GSI RetryQueueIndex (status, next_attempt_key = <next_attempt_epoch>#<dispatch_id>).
+  # Items expire via TTL (expires_at) after 30 days.
+  # ------------------------------------------------------------
+
+  NotificationLogTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "medislot-${EnvironmentName}-notification-log"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: event_id
+          AttributeType: S
+        - AttributeName: dispatch_key
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: next_attempt_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: event_id
+          KeyType: HASH
+        - AttributeName: dispatch_key
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: RetryQueueIndex
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: next_attempt_key
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: MediSlot
+
+  # ------------------------------------------------------------
+  # SNS: OPERATIONS ALARMS (Milestone 7)
+  # Every CloudWatch alarm and the AWS Budgets alert publish here. Created in the
+  # data stack because it is deployed first, so every later stack can use it.
+  # ------------------------------------------------------------
+
+  OperationsAlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "medislot-${EnvironmentName}-operations-alarms"
+      # Not encrypted with the AWS-managed aws/sns key on purpose: CloudWatch alarms and
+      # AWS Budgets cannot publish to a topic that uses it. Alarm messages hold no personal data.
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: MediSlot
+
+  OperationsAlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref OperationsAlarmTopic
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref OperationsAlarmTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+          - Sid: AllowBudgetAlerts
+            Effect: Allow
+            Principal:
+              Service: budgets.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref OperationsAlarmTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  OperationsAlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref OperationsAlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ------------------------------------------------------------
+  # EVENTBRIDGE: BUSINESS EVENTS (Milestone 5)
+  # AppointmentBooked, AppointmentCancelled and SlotSeatFreed are published here
+  # (source medislot.booking). Later milestones attach rules and targets, e.g. the
+  # waitlist promotion consumer for SlotSeatFreed.
+  # ------------------------------------------------------------
+
+  MediSlotEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub "medislot-${EnvironmentName}-events"
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: MediSlot
+
+  # ------------------------------------------------------------
+  # S3: REPORTS
+  # Bucket names include account and region to reduce collisions.
+  # ------------------------------------------------------------
+
+  ReportsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "medislot-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}-reports"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: MediSlot
+
+  ReportsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ReportsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - s3:GetObject
+              - s3:GetObjectVersion
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+              - s3:ListBucket
+              - s3:ListBucketVersions
+              - s3:GetObjectTagging
+              - s3:PutObjectTagging
+              - s3:AbortMultipartUpload
+              - s3:ListMultipartUploadParts
+              - s3:RestoreObject
+            Resource:
+              - !GetAtt ReportsBucket.Arn
+              - !Sub "${ReportsBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  # ------------------------------------------------------------
+  # S3: APPLICATION ASSETS
+  # ------------------------------------------------------------
+
+  AssetsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "medislot-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}-assets"
+      VersioningConfiguration:
+        Status: Enabled
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins:
+              - "*"
+            AllowedMethods:
+              - PUT
+              - GET
+              - HEAD
+            AllowedHeaders:
+              - "*"
+            ExposedHeaders:
+              - ETag
+            MaxAge: 3000
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Project
+          Value: MediSlot
+
+  AssetsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AssetsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - s3:GetObject
+              - s3:GetObjectVersion
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+              - s3:ListBucket
+              - s3:ListBucketVersions
+              - s3:GetObjectTagging
+              - s3:PutObjectTagging
+              - s3:AbortMultipartUpload
+              - s3:ListMultipartUploadParts
+              - s3:RestoreObject
+            Resource:
+              - !GetAtt AssetsBucket.Arn
+              - !Sub "${AssetsBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  # ------------------------------------------------------------
+  # DATABASE CONNECTION SETTINGS IN SSM PARAMETER STORE
+  # The password remains in the RDS-managed Secrets Manager secret.
+  # ------------------------------------------------------------
+
+  DatabaseHostParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /medislot/${EnvironmentName}/database/host
+      Type: String
+      Value: !GetAtt MediSlotDatabase.Endpoint.Address
+      Description: Private RDS endpoint hostname
+      Tags:
+        Project: MediSlot
+        Environment: !Ref EnvironmentName
+
+  DatabasePortParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /medislot/${EnvironmentName}/database/port
+      Type: String
+      Value: !GetAtt MediSlotDatabase.Endpoint.Port
+      Description: RDS MySQL port
+      Tags:
+        Project: MediSlot
+        Environment: !Ref EnvironmentName
+
+  DatabaseNameParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /medislot/${EnvironmentName}/database/name
+      Type: String
+      Value: medislot
+      Description: MediSlot database name
+      Tags:
+        Project: MediSlot
+        Environment: !Ref EnvironmentName
+
+  DatabaseUsernameParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /medislot/${EnvironmentName}/database/username
+      Type: String
+      Value: medislotadmin
+      Description: RDS master username; password remains RDS-managed in Secrets Manager
+      Tags:
+        Project: MediSlot
+        Environment: !Ref EnvironmentName
+
+  # ------------------------------------------------------------
+  # BOOKING AND REFUND CONFIGURATION (Milestone 5)
+  # Change these values in Parameter Store to change behaviour; no redeploy is
+  # needed (Lambdas re-read them about once a minute). Tiers are listed from the
+  # longest to the shortest notice. A tier matches when the time left is at least
+  # min_hours, or strictly more than min_hours when "inclusive" is false. The last
+  # tier must start at 0 hours so every cancellation matches a tier.
+  # ------------------------------------------------------------
+
+  RefundPolicyParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /medislot/${EnvironmentName}/booking/refund-policy
+      Type: String
+      Tier: Standard
+      Value: >-
+        {"currency":"INR","tiers":[
+        {"name":"GT_48H","min_hours":48,"inclusive":false,"percent":100},
+        {"name":"24H_TO_48H","min_hours":24,"inclusive":true,"percent":75},
+        {"name":"6H_TO_24H","min_hours":6,"inclusive":true,"percent":50},
+        {"name":"LT_6H","min_hours":0,"inclusive":true,"percent":0}]}
+      Description: Refund tiers (notice windows and percentages) for patient cancellations
+      Tags:
+        Project: MediSlot
+        Environment: !Ref EnvironmentName
+
+  MaxUpcomingPerDoctorParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /medislot/${EnvironmentName}/booking/max-upcoming-per-doctor
+      Type: String
+      Value: "3"
+      Description: Most upcoming appointments one patient may hold with the same doctor
+      Tags:
+        Project: MediSlot
+        Environment: !Ref EnvironmentName
+
+  MaxConflictRetriesParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /medislot/${EnvironmentName}/booking/max-conflict-retries
+      Type: String
+      Value: "6"
+      Description: How many times a booking retries a seat claim that lost a race on the slot-state item
+      Tags:
+        Project: MediSlot
+        Environment: !Ref EnvironmentName
+
+  # ------------------------------------------------------------
+  # WAITLIST AND RESCHEDULE CONFIGURATION (Milestone 6)
+  # Read by the Lambdas about once a minute, so a change needs no redeploy.
+  # ------------------------------------------------------------
+
+  WaitlistHoldMinutesParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /medislot/${EnvironmentName}/waitlist/hold-minutes
+      Type: String
+      Value: "15"
+      Description: How long a waitlist hold offer reserves the freed seat (minutes)
+      Tags:
+        Project: MediSlot
+        Environment: !Ref EnvironmentName
+
+  WaitlistMaxActiveParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /medislot/${EnvironmentName}/waitlist/max-active-per-patient
+      Type: String
+      Value: "5"
+      Description: Most waitlists one patient may be on at the same time
+      Tags:
+        Project: MediSlot
+        Environment: !Ref EnvironmentName
+
+  RescheduleMaxParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /medislot/${EnvironmentName}/reschedule/max-reschedules
+      Type: String
+      Value: "2"
+      Description: Most times one appointment may be rescheduled
+      Tags:
+        Project: MediSlot
+        Environment: !Ref EnvironmentName
+
+  RescheduleCutoffHoursParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /medislot/${EnvironmentName}/reschedule/cutoff-hours
+      Type: String
+      Value: "6"
+      Description: No reschedule within this many hours of the appointment start
+      Tags:
+        Project: MediSlot
+        Environment: !Ref EnvironmentName
+
+  RescheduleForceFailureParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /medislot/${EnvironmentName}/reschedule/force-release-failure
+      Type: String
+      Value: "false"
+      Description: Checkpoint fault injection. "true" makes the saga's ReleaseOriginalSeat step fail so the compensation runs. Keep "false".
+      Tags:
+        Project: MediSlot
+        Environment: !Ref EnvironmentName
+
+Outputs:
+  DatabaseEndpointAddress:
+    Description: Private RDS endpoint hostname.
+    Value: !GetAtt MediSlotDatabase.Endpoint.Address
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-DatabaseEndpointAddress"
+
+  DatabaseEndpointPort:
+    Description: RDS MySQL port.
+    Value: !GetAtt MediSlotDatabase.Endpoint.Port
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-DatabaseEndpointPort"
+
+  DatabaseName:
+    Value: medislot
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-DatabaseName"
+
+  DatabaseSecretArn:
+    Description: Secrets Manager ARN containing the RDS master credentials.
+    Value: !GetAtt MediSlotDatabase.MasterUserSecret.SecretArn
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-DatabaseSecretArn"
+
+  RefreshTokensTableName:
+    Value: !Ref RefreshTokensTable
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-RefreshTokensTableName"
+
+  SlotStateTableName:
+    Value: !Ref SlotStateTable
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-SlotStateTableName"
+
+  WaitlistsTableName:
+    Value: !Ref WaitlistsTable
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-WaitlistsTableName"
+
+  OffersTableName:
+    Value: !Ref OffersTable
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-OffersTableName"
+
+  ReportsBucketName:
+    Value: !Ref ReportsBucket
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-ReportsBucketName"
+
+  AssetsBucketName:
+    Value: !Ref AssetsBucket
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-AssetsBucketName"
+
+  IdempotencyTableName:
+    Value: !Ref IdempotencyTable
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-IdempotencyTableName"
+
+  EventBusName:
+    Value: !Ref MediSlotEventBus
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-EventBusName"
+
+  EventBusArn:
+    Value: !GetAtt MediSlotEventBus.Arn
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-EventBusArn"
+
+  NotificationLogTableName:
+    Value: !Ref NotificationLogTable
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-NotificationLogTableName"
+
+  OperationsAlarmTopicArn:
+    Value: !Ref OperationsAlarmTopic
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-OperationsAlarmTopicArn"
+
+  DatabaseInstanceId:
+    Value: !Ref MediSlotDatabase
+    Export:
+      Name: !Sub "medislot-${EnvironmentName}-DatabaseInstanceId"

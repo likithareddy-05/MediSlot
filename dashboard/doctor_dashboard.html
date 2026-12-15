@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MediSlot | Doctor Dashboard</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700;800&family=Instrument+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{--ink:#10272b;--teal:#0f766e;--teal-d:#0b4f4a;--mint:#e3f1ee;--bg:#eef3f1;--paper:#fbfdfc;--line:#c9d9d5;--muted:#59706f;--signal:#ff5b4a;--red:#b3261e;--green:#0f766e;--head:"Bricolage Grotesque","Trebuchet MS",system-ui,sans-serif;--body:"Instrument Sans","Segoe UI",system-ui,sans-serif}
+*{box-sizing:border-box}html{scroll-padding-top:80px}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 var(--body)}
+button,input,select,textarea{font:inherit;color:inherit}button{cursor:pointer}
+:focus-visible{outline:3px solid var(--signal);outline-offset:2px}
+.hidden{display:none!important}
+/* header rail */
+.shell{display:flex;flex-direction:column;min-height:100vh}
+.sidebar{position:sticky;top:0;z-index:20;background:var(--ink);color:#d5e6e2;display:flex;align-items:center;gap:28px;padding:0 32px;min-height:62px;overflow-x:auto}
+.brand{display:flex;align-items:center;gap:10px;font:800 22px/1 var(--head);color:var(--paper);letter-spacing:-.5px;white-space:nowrap}
+.brand-mark{width:30px;height:30px;border-radius:50% 50% 50% 4px;background:var(--signal);color:var(--ink);display:grid;place-items:center;font:800 16px var(--head)}
+.sidebar>div:nth-child(2){flex:1;min-width:0}
+.side-label,.side-note{display:none}
+.nav{display:flex;gap:4px;align-items:stretch}
+.nav button{border:0;background:none;color:#9fbdb7;padding:21px 14px 18px;font-weight:600;white-space:nowrap;border-bottom:3px solid transparent}
+.nav button:hover{color:#fff}
+.nav button.active{color:#fff;border-bottom-color:var(--signal)}
+/* page header with ruler */
+.main{min-width:0;flex:1}
+.topbar{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;max-width:1280px;margin:0 auto;padding:34px 32px 26px;position:relative}
+.topbar h1{margin:0;font:800 clamp(28px,4vw,42px)/1.05 var(--head);letter-spacing:-1px}
+.topbar small{display:block;margin-top:6px;color:var(--muted);font-size:15px}
+.topbar::after{content:"";position:absolute;left:32px;right:32px;bottom:0;height:14px;background:repeating-linear-gradient(90deg,var(--ink) 0 1.5px,transparent 1.5px 12px),repeating-linear-gradient(90deg,var(--ink) 0 2px,transparent 2px 60px);background-size:100% 7px,100% 14px;background-repeat:repeat-x;background-position:0 100%,0 100%;opacity:.55}
+.content{max-width:1560px;margin:0 auto;padding:28px 20px 64px}
+/* forms */
+.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}.full{grid-column:1/-1}
+.field label{display:block;font-size:13px;font-weight:700;margin-bottom:6px}
+.field input,.field select,.field textarea{width:100%;border:1.5px solid var(--line);border-radius:10px;padding:11px 12px;background:#fff;min-height:44px}
+.field textarea{min-height:84px;resize:vertical}
+.field input:focus,.field select:focus,.field textarea:focus{border-color:var(--teal);box-shadow:0 0 0 3px rgba(15,118,110,.18);outline:0}
+.field input[readonly]{background:var(--mint);color:var(--muted)}
+.btn{border:1.5px solid var(--ink);background:var(--ink);color:#fff;border-radius:999px;padding:10px 20px;font-weight:700;transition:background .15s,color .15s}
+.btn:hover{background:var(--teal-d);border-color:var(--teal-d)}
+.btn.secondary{background:transparent;color:var(--ink)}.btn.secondary:hover{background:var(--mint);color:var(--ink);border-color:var(--ink)}
+.btn.danger{background:transparent;color:var(--red);border-color:var(--red)}.btn.danger:hover{background:var(--red);color:#fff}
+.btn.small{padding:6px 14px;font-size:13px}.btn:disabled{opacity:.5;cursor:wait}
+.actions,.filebox{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.actions{margin-top:18px}
+/* sheets */
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:22px;align-items:start}
+.card{background:var(--paper);border:1.5px solid var(--ink);border-radius:4px 22px 4px 22px;padding:24px;box-shadow:6px 6px 0 var(--mint)}
+.card h3{margin:0 0 12px;font:700 18px var(--head);display:flex;align-items:center;gap:9px}
+.card h3::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--signal)}
+.panel{display:none}.panel.active{display:block}
+.section-head{display:flex;justify-content:space-between;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:20px}
+.section-head h2{margin:0;font:700 26px var(--head);letter-spacing:-.4px}.section-head p{margin:4px 0 0;color:var(--muted);max-width:60ch}
+.muted{color:var(--muted)}.hint{background:var(--mint);border-left:4px solid var(--teal);padding:12px 16px;border-radius:0 10px 10px 0;margin-bottom:20px}
+.status{margin:0 0 18px;padding:10px 14px;border-radius:10px;font-weight:600;min-height:0}.status:empty{display:none}
+.status.ok{background:var(--mint);color:var(--teal-d)}.status.err{background:#fde8e5;color:var(--red)}
+.empty{padding:22px;border:1.5px dashed var(--line);border-radius:12px;color:var(--muted);text-align:center}
+.table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse}th{text-align:left;font-size:13px;color:var(--muted);font-weight:700;padding:8px 10px;border-bottom:1.5px solid var(--ink)}td{padding:12px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
+.pill{display:inline-block;padding:2px 11px;border-radius:999px;background:var(--mint);color:var(--teal-d);font-weight:700;font-size:12px;border:1px solid var(--teal)}
+.pill.off{background:#eceff0;color:#5b6769;border-color:#a9b4b6}
+/* schedule: time blocks */
+.slot-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px;margin-top:16px}
+.slot{background:#fff;border:1.5px solid var(--line);border-left:6px solid var(--teal);border-radius:4px 14px 14px 4px;padding:14px 16px}
+.slot strong{font:700 16px var(--head)}
+.slot.cancelled{border-left-color:var(--red);background:#fbf3f2}.slot.cancelled strong,.slot.cancelled>div:first-of-type{text-decoration:line-through;color:var(--muted)}
+.slot .slot-actions{margin-top:10px}.btn.small[disabled]{cursor:not-allowed}
+small.note{display:block;margin-top:4px;color:var(--muted)}
+/* schedule: week view */
+.week-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px;margin-top:16px;padding-bottom:6px}
+.day-col{background:#fff;border:1.5px solid var(--line);border-radius:12px;padding:8px;display:flex;flex-direction:column;gap:6px;min-width:0}
+.day-col.today{border-color:var(--teal);box-shadow:0 0 0 3px rgba(15,118,110,.15)}.day-col.blackout{background:#fbf3f2}
+.day-head{display:flex;justify-content:space-between;align-items:baseline;gap:6px;border-bottom:1px solid var(--line);padding-bottom:6px;font:700 14px var(--head)}
+.day-head small{color:var(--muted);font:600 12px var(--body)}
+.day-empty{color:var(--muted);font-size:13px;padding:6px 2px}.day-col.past{background:#f4f6f6}.week-grid.single{grid-template-columns:minmax(0,560px)}
+.wslot{border:1.5px solid var(--line);border-left:5px solid var(--teal);border-radius:4px 10px 10px 4px;padding:6px 7px;background:var(--paper);font-size:12px;overflow-wrap:anywhere;min-width:0}
+.wslot strong{display:block;font:700 13px var(--head)}.wslot .meta{color:var(--muted)}
+.wslot.full{border-left-color:var(--signal)}.wslot.cancelled{border-left-color:var(--red);background:#fbf3f2}.wslot.cancelled strong{text-decoration:line-through;color:var(--muted)}
+.wslot details{margin-top:4px}.wslot summary{cursor:pointer;color:var(--teal-d);font-weight:600}.wslot .slot-actions{margin-top:6px}
+/* profile */
+.profile-top{display:flex;gap:22px;align-items:center;flex-wrap:wrap;margin-bottom:24px;padding-bottom:22px;border-bottom:1.5px dashed var(--line)}
+.avatar{width:104px;height:104px;border-radius:50% 50% 50% 8px;object-fit:cover;border:2px solid var(--ink);background:var(--mint) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 104 104'%3E%3Cpath d='M8 56h24l8-22 14 44 10-30 6 8h26' fill='none' stroke='%230f766e' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/cover;color:transparent;font-size:0}
+.toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,30px);background:var(--ink);color:#fff;padding:12px 20px;border-radius:999px;opacity:0;pointer-events:none;transition:.25s;z-index:60;max-width:92vw}.toast.show{opacity:1;transform:translate(-50%,0)}
+/* sign in */
+.login-wrap{min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--ink) repeating-linear-gradient(90deg,rgba(255,255,255,.05) 0 1.5px,transparent 1.5px 12px)}
+.login-card{background:var(--paper);border:2px solid var(--signal);border-radius:4px 28px 4px 28px;padding:34px;box-shadow:10px 10px 0 var(--teal)}
+.login-card h1{font:800 32px/1.1 var(--head);letter-spacing:-.8px;margin:0 0 8px}.login-card p{color:var(--muted)}
+.login-card form .field{margin-bottom:14px}.login-card .fields .field{margin:0}
+.login-error{color:var(--red);font-weight:600;margin-top:12px;white-space:pre-line}
+@media(max-width:900px){.week-grid{grid-template-columns:1fr}}
+.appt-row{display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin:5px 0;padding-top:5px;border-top:1px dashed var(--line)}
+.appt-row .who{min-width:0;overflow-wrap:anywhere}
+select.appt-status{font:600 12px var(--body,inherit);padding:4px 6px;border:1.5px solid var(--teal);border-radius:8px;background:#fff;color:var(--ink);max-width:100%}
+.appt-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;align-items:end;margin-bottom:14px}
+@media(max-width:700px){.sidebar{padding:0 14px;gap:14px}.topbar,.content{padding-left:16px;padding-right:16px}.topbar::after{left:16px;right:16px}.card{padding:18px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+.pw-wrap{position:relative;display:block}.pw-wrap input{padding-right:48px}
+.pw-toggle{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:36px;height:36px;border:0;background:transparent;border-radius:8px;cursor:pointer;display:flex;align-items:center;justify-content:center;color:var(--muted,#5b6b6b)}
+.pw-toggle:hover{background:rgba(15,118,110,.10);color:var(--teal,#0f766e)}.pw-toggle:focus-visible{outline:2px solid var(--teal,#0f766e)}
+</style>
+</head>
+<body>
+<section class="login-wrap" id="loginScreen"><div class="login-card" style="width:min(760px,100%);max-height:94vh;overflow:auto"><div class="brand" style="color:var(--navy);padding:0;margin-bottom:22px"><span class="brand-mark">M</span> MediSlot</div>
+<div id="loginView"><h1>Doctor sign in</h1><p>Sign in with your registered doctor account to manage your practice.</p><form id="loginForm"><div class="field"><label for="loginEmail">Email address</label><input id="loginEmail" type="email" autocomplete="username" required maxlength="254"></div><div class="field"><label for="loginPassword">Password</label><input id="loginPassword" type="password" autocomplete="current-password" required></div><button class="btn" id="loginButton" type="submit">Sign in</button><div class="login-error" id="loginError" role="alert"></div></form><p style="margin:18px 0 0">New to MediSlot? <button class="btn secondary" type="button" id="showRegister">Create doctor account</button></p></div>
+<div id="registerView" class="hidden"><h1>Create doctor account</h1><p>Register your professional and contact details. After registration, sign in with your email and password.</p>
+<form id="registerForm"><div class="fields">
+<div class="field"><label>First name</label><input name="first_name" required maxlength="50" autocomplete="given-name"></div>
+<div class="field"><label>Last name</label><input name="last_name" required maxlength="50" autocomplete="family-name"></div>
+<div class="field"><label>Email address</label><input name="email" type="email" required maxlength="254" autocomplete="email"></div>
+<div class="field"><label>Password (minimum 10 characters, letters and numbers)</label><input name="password" type="password" required minlength="10" autocomplete="new-password"></div>
+<div class="field"><label>Phone number</label><input name="phone" type="tel" required pattern="[6-9][0-9]{9}" minlength="10" maxlength="10" inputmode="numeric" autocomplete="tel-national" title="Enter a 10-digit Indian mobile number starting with 6, 7, 8 or 9 (digits only)" placeholder="9876543210"></div>
+<div class="field"><label>Date of birth</label><input name="date_of_birth" type="date" required></div>
+<div class="field"><label>Gender</label><select name="gender" required><option value="">Select gender</option><option value="MALE">Male</option><option value="FEMALE">Female</option><option value="OTHER">Other</option><option value="PREFER_NOT_TO_SAY">Prefer not to say</option></select></div>
+<div class="field"><label>Specialization</label><select name="specialization_id" class="js-specialization" required><option value="">Loading…</option></select></div><div class="field"><label>Hospital</label><select name="hospital_id" class="js-hospital" required><option value="">Loading…</option></select></div>
+<div class="field"><label>Medical license number</label><input name="license_number" required pattern="[A-Za-z]{2}-[0-9]{5}" placeholder="TS-12345" title="Two letters, hyphen, five digits"></div>
+<div class="field"><label>Years of experience</label><input name="years_of_experience" type="number" required min="0" max="60" step="1"></div>
+<div class="field full"><label>Residential address</label><textarea name="address" required></textarea></div>
+<div class="field full"><label>Clinic address</label><textarea name="clinic_address" required></textarea></div>
+</div><div class="actions"><button class="btn" id="registerButton" type="submit">Create account</button><button class="btn secondary" type="button" id="backToLogin">Back to sign in</button></div><div class="login-error" id="registerError" role="alert"></div></form></div></div></section>
+<div class="shell hidden" id="appShell">
+<aside class="sidebar"><div class="brand"><span class="brand-mark">M</span> MediSlot</div><div><div class="side-label">DOCTOR WORKSPACE</div><nav class="nav">
+<button class="active" data-panel="overview">Overview</button><button data-panel="profile">My Profile</button><button data-panel="consultations">Consultations</button><button data-panel="availability">Availability</button><button data-panel="blackouts">Blackout Dates</button><button data-panel="schedule">My Schedule</button><button data-panel="appointments">Appointments</button><button data-panel="cancelled">Cancelled</button>
+</nav></div></aside>
+<main class="main"><header class="topbar"><div><h1 id="pageTitle">Doctor overview</h1><small id="welcome">Manage your profile and appointment availability</small></div><div class="filebox"><button class="btn secondary" id="refreshAll">↻ Refresh data</button><button class="btn danger" id="logoutButton">Logout</button></div></header>
+<div class="content"><div id="connectionStatus" class="status" aria-live="polite"></div>
+<section class="panel active" id="panel-overview"><div class="section-head"><div><h2 id="overviewGreeting">Welcome to MediSlot</h2><p>Your practice at a glance. Figures below are loaded from your MediSlot records.</p></div></div><div class="grid"><div class="card"><h3>Profile</h3><div id="overviewProfile" class="muted">Connect to load your profile.</div><div class="actions"><button class="btn small" data-go="profile">Edit profile</button></div></div><div class="card"><h3>Today's schedule</h3><div id="overviewSchedule" class="muted">Connect to load today's schedule.</div><div class="actions"><button class="btn small" data-go="schedule">Open schedule</button></div></div><div class="card"><h3>Consultation types</h3><div id="overviewConsults" class="muted">Not loaded yet.</div><div class="actions"><button class="btn small secondary" data-go="consultations">Manage consultations</button></div></div><div class="card"><h3>Availability</h3><div id="overviewAvailability" class="muted">Not loaded yet.</div><div class="actions"><button class="btn small secondary" data-go="availability">Edit availability</button></div></div></div></section>
+<section class="panel" id="panel-profile"><div class="section-head"><div><h2>Professional profile</h2><p>Update the details patients see when viewing your doctor profile.</p></div></div><div class="card"><div class="profile-top"><img id="photoPreview" class="avatar" alt=""><div><strong>Profile photo</strong><p class="muted" style="margin:3px 0 9px">JPG, PNG or WEBP. Uploaded privately to S3; preview is shown on this device.</p><div class="filebox"><input id="photoFile" type="file" accept="image/jpeg,image/png,image/webp"><button class="btn secondary small" id="uploadPhoto">Upload photo</button></div></div></div><form id="profileForm"><div class="fields">
+<div class="field"><label>Email address (registered account)</label><input name="email" type="email" readonly></div><div class="field"><label>First name</label><input name="first_name" required maxlength="50"></div><div class="field"><label>Last name</label><input name="last_name" required maxlength="50"></div><div class="field"><label>Phone</label><input name="phone" type="tel" required pattern="[6-9][0-9]{9}" minlength="10" maxlength="10" inputmode="numeric" autocomplete="tel-national" title="Enter a 10-digit Indian mobile number starting with 6, 7, 8 or 9 (digits only)" placeholder="9876543210"></div><div class="field"><label>Date of birth</label><input name="date_of_birth" type="date" required></div><div class="field"><label>Gender</label><select name="gender"><option value="FEMALE">Female</option><option value="MALE">Male</option><option value="OTHER">Other</option><option value="PREFER_NOT_TO_SAY">Prefer not to say</option></select></div><div class="field"><label>Specialization</label><select name="specialization_id" class="js-specialization" required><option value="">Loading…</option></select></div><div class="field"><label>Hospital</label><select name="hospital_id" class="js-hospital" required><option value="">Loading…</option></select></div><div class="field"><label>License number (read-only)</label><input name="license_number" readonly></div><div class="field"><label>Years of experience</label><input name="years_of_experience" type="number" min="0" max="60" required></div><div class="field full"><label>Residential address</label><textarea name="address" required></textarea></div><div class="field full"><label>Clinic address</label><textarea name="clinic_address" required></textarea></div></div><div class="actions"><button class="btn" type="submit">Save profile</button></div></form></div></section>
+<section class="panel" id="panel-consultations"><div class="section-head"><div><h2>Consultation types</h2><p>Configure the services, duration, fee and capacity you offer.</p></div></div><div class="grid"><div class="card"><h3 id="consultFormTitle">Add consultation type</h3><form id="consultForm"><input type="hidden" name="consultation_type_id"><div class="fields"><div class="field full"><label>Consultation type</label><select name="consultation_name" id="consultationName" required><option value="">Select consultation type</option><option>Quick Consult</option><option>Standard Consult</option><option>Detailed Consult</option><option>Health Camp Session</option></select></div><div class="field"><label>Duration (fixed by type)</label><input name="duration_minutes" id="consultationDuration" type="number" readonly value="30" required></div><div class="field"><label>Fee (₹)</label><input name="fee" type="number" min="0" step="0.01" value="500" required></div><div class="field"><label>Slot capacity</label><input name="slot_capacity" id="consultationCapacity" type="number" min="1" max="1" value="1" readonly required><small id="capacityHelp" class="muted">One patient per appointment.</small></div></div><div class="actions"><button class="btn" type="submit">Save consultation</button><button class="btn secondary" type="button" id="cancelConsultEdit">Clear</button></div></form></div><div class="card"><h3>Your consultation types</h3><div id="consultTable" class="empty">Connect to load consultation types.</div></div></div></section>
+<section class="panel" id="panel-availability"><div class="section-head"><div><h2>Weekly availability</h2><p>Choose recurring working hours for each consultation type.</p></div></div><div class="grid"><div class="card"><h3 id="availabilityFormTitle">Add weekly availability</h3><form id="availabilityForm"><input type="hidden" name="availability_pattern_id"><div class="fields"><div class="field"><label>Consultation type</label><select name="consultation_type_id" required id="availabilityConsultation"></select></div><div class="field"><label>Weekday</label><select name="weekday"><option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option><option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option><option value="7">Sunday</option></select></div><div class="field"><label>Start time</label><input name="start_time" type="time" value="09:00" required></div><div class="field"><label>End time</label><input name="end_time" type="time" value="17:00" required></div><div class="field full"><label>Practice timezone</label><select name="home_timezone" required><option value="Asia/Kolkata">India Standard Time — Asia/Kolkata</option><option value="UTC">UTC</option><option value="Asia/Dubai">Gulf Standard Time — Asia/Dubai</option><option value="Europe/London">UK — Europe/London</option><option value="America/New_York">US Eastern — America/New_York</option></select></div></div><div class="actions"><button class="btn" type="submit">Save availability</button><button class="btn secondary" type="button" id="cancelAvailabilityEdit">Clear</button></div></form></div><div class="card"><h3>Current weekly patterns</h3><div id="availabilityTable" class="empty">Connect to load availability.</div></div></div></section>
+<section class="panel" id="panel-blackouts"><div class="section-head"><div><h2>Blackout dates</h2><p>Block days when you are unavailable. Adding a blackout date deletes that day's slots. If patients had booked any of them, those appointments are cancelled and the patients are refunded in full and notified. Patients on those slots' waitlists are removed from the line and notified.</p></div></div><div class="grid"><div class="card"><h3>Add a blackout date</h3><form id="blackoutForm"><div class="fields"><div class="field full"><label>Date</label><input name="blackout_date" type="date" required></div><div class="field full"><label>Reason (optional)</label><input name="reason" maxlength="255" placeholder="Leave / conference / clinic closed"></div></div><div class="actions"><button class="btn" type="submit">Add blackout</button></div></form></div><div class="card"><h3>Blocked dates</h3><div id="blackoutTable" class="empty">Connect to load blackout dates.</div></div></div></section>
+<section class="panel" id="panel-schedule"><div class="section-head"><div><h2>Doctor schedule</h2><p>Your slots for the whole week at a glance. Pick a date to see only that day, including past dates.</p></div><div class="filebox"><button class="btn secondary" id="prevWeek" type="button" aria-label="Previous week">◀ Previous</button><button class="btn secondary hidden" id="showWeek" type="button">Show full week</button><button class="btn secondary" id="thisWeek" type="button">This week</button><button class="btn secondary" id="nextWeek" type="button" aria-label="Next week">Next ▶</button><input id="scheduleDate" type="date" aria-label="Show the slots of this date"><button class="btn" id="loadSchedule" type="button">Go</button></div></div><div class="hint">Slot times are stored as UTC instants and displayed in your home timezone. The rolling 30-day slot window refreshes automatically after availability changes.</div><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><h3 style="margin:0" id="weekTitle">Week view</h3><span class="muted">Future slots refresh automatically when availability changes.</span></div><div id="scheduleSummary" class="status">Loading your week…</div><div id="scheduleSlots" class="week-grid"><div class="empty" style="grid-column:1/-1">No schedule loaded.</div></div></div></section>
+<section class="panel" id="panel-appointments"><div class="section-head"><div><h2>Appointments</h2><p>Every appointment in a date range. Filter by status and set the status of any appointment from its dropdown.</p></div></div><div class="card"><div class="appt-filters"><div class="field"><label for="apptFrom">From</label><input id="apptFrom" type="date"></div><div class="field"><label for="apptTo">To</label><input id="apptTo" type="date"></div><div class="field"><label for="apptStatus">Status</label><select id="apptStatus"><option value="">All</option><option value="CONFIRMED">Confirmed</option><option value="COMPLETED">Completed</option><option value="NO_SHOW">No-show</option><option value="CANCELLED">Cancelled</option></select></div><div><button class="btn" id="loadAppointments" type="button">Show</button></div></div><div id="apptSummary" class="status"></div><div id="apptTable"></div></div></section>
+<section class="panel" id="panel-cancelled"><div class="section-head"><div><h2>Cancelled appointments</h2><p>History of appointments cancelled by patients or by you, with the refund that was issued.</p></div></div><div class="card"><div class="appt-filters"><div class="field"><label for="canFrom">From</label><input id="canFrom" type="date"></div><div class="field"><label for="canTo">To</label><input id="canTo" type="date"></div><div><button class="btn" id="loadCancelled" type="button">Show</button></div></div><div id="canSummary" class="status"></div><div id="canTable"></div></div></section>
+</div></main></div><div class="toast" id="toast"></div>
+<script>
+(()=>{'use strict';
+const $=s=>document.querySelector(s), $$=s=>Array.from(document.querySelectorAll(s));
+const state={viewMode:'week',csrf:'',profile:null,consultations:[],availability:[],blackouts:[],lastErrors:[],homeTimezone:'Asia/Kolkata'};
+const CONSULTATION_RULES={'Quick Consult':{duration:15,min:1,max:1},'Standard Consult':{duration:30,min:1,max:1},'Detailed Consult':{duration:60,min:1,max:1},'Health Camp Session':{duration:60,min:2,max:10}};
+// Hospital and specialization dropdowns: lists come from the database through /bff/lookups.
+const lookups={hospitals:[],specializations:[],promise:null};
+function fillSelect(sel,items,idKey,labelOf,placeholder){const keep=sel.value;sel.innerHTML=`<option value="">${placeholder}</option>`+items.map(i=>`<option value="${esc(i[idKey])}">${esc(labelOf(i))}</option>`).join('');if(keep)sel.value=keep}
+function renderLookups(){$$('select.js-specialization').forEach(s=>fillSelect(s,lookups.specializations,'specialization_id',i=>i.specialization_name,'Select specialization'));$$('select.js-hospital').forEach(s=>fillSelect(s,lookups.hospitals,'hospital_id',i=>`${i.hospital_name} — ${i.city}`,'Select hospital'))}
+function lookupsFailed(){$$('select.js-specialization,select.js-hospital').forEach(s=>{s.innerHTML='<option value="">Could not load the list. Refresh the page.</option>'})}
+function loadLookups(){if(lookups.promise)return lookups.promise;lookups.promise=(async()=>{const r=await fetch('/bff/lookups',{credentials:'same-origin'});let d={};try{d=await r.json()}catch{}if(!r.ok)throw new Error(d.message||'Unable to load the hospital and specialization lists');lookups.hospitals=d.hospitals||[];lookups.specializations=d.specializations||[];renderLookups()})().catch(e=>{lookups.promise=null;throw e});return lookups.promise}
+function todayInTimezone(tz='Asia/Kolkata'){return new Intl.DateTimeFormat('en-CA',{timeZone:tz,year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date())}
+$('#scheduleDate').value=todayInTimezone(state.homeTimezone);
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function toast(msg){const t=$('#toast');t.textContent=msg;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),3500)}
+function setStatus(msg,kind=''){const el=$('#connectionStatus');el.textContent=msg;el.className='status '+kind}
+function formObj(form){return Object.fromEntries(new FormData(form).entries())}
+async function api(path,method='GET',body){const opts={method,credentials:'same-origin',headers:{Accept:'application/json','X-CSRF-Token':state.csrf}};if(body!==undefined){opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body)}const res=await fetch('/bff/api'+path,opts);let data={};try{data=await res.json()}catch{}if(!res.ok){if(res.status===401){showLogin('Your session expired. Please sign in again.')}throw new Error(data.message||`Request failed (${res.status})`)}return data}
+function showPanel(name){$$('.panel').forEach(p=>p.classList.toggle('active',p.id==='panel-'+name));$$('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.panel===name));const titles={overview:'Doctor overview',profile:'My profile',consultations:'Consultation types',availability:'Weekly availability',blackouts:'Blackout dates',schedule:'My schedule',appointments:'Appointments',cancelled:'Cancelled appointments'};$('#pageTitle').textContent=titles[name]||'Doctor dashboard'}
+$$('.nav button').forEach(b=>b.addEventListener('click',()=>showPanel(b.dataset.panel)));$$('[data-go]').forEach(b=>b.addEventListener('click',()=>showPanel(b.dataset.go)));
+
+const INDIAN_MOBILE=/^[6-9][0-9]{9}$/;
+const PHONE_ERROR='Enter a valid 10-digit Indian mobile number starting with 6, 7, 8 or 9 (digits only, no spaces, +91 or symbols).';
+function checkPhone(v){const t=String(v??'').trim();if(!INDIAN_MOBILE.test(t))throw new Error(PHONE_ERROR);return t}
+async function loadProfile(){await loadLookups().catch(()=>{});const d=await api('/profile');state.profile=d.profile||{};const f=$('#profileForm');[['specialization_id',state.profile.specialization],['hospital_id',state.profile.hospital_name?state.profile.hospital_name+(state.profile.hospital_city?' — '+state.profile.hospital_city:''):'']].forEach(([k,label])=>{const el=f.elements[k],id=state.profile[k];if(el&&id&&![...el.options].some(o=>o.value===String(id)))el.add(new Option(label||('#'+id),String(id)))});Object.entries(state.profile).forEach(([k,v])=>{if(f.elements[k]){const value=v??'';f.elements[k].value=k==='date_of_birth'?String(value).slice(0,10):String(value)}});const doctorName=[state.profile.first_name,state.profile.last_name].filter(Boolean).join(' ').trim()||'Doctor';$('#welcome').textContent=`Welcome, Dr. ${doctorName} · ${state.profile.specialization||'Doctor'}`;$('#overviewGreeting').textContent=`Welcome, Dr. ${doctorName}!`;$('#overviewProfile').innerHTML=`<strong>Dr. ${esc(state.profile.first_name)} ${esc(state.profile.last_name)}</strong><br>${esc(state.profile.specialization||'Specialization not set')}${state.profile.hospital_name?` · ${esc(state.profile.hospital_name)}`:''}<br><span class="muted">${esc(state.profile.phone||'')}</span>`;if(state.profile.photo_url){$('#photoPreview').src=state.profile.photo_url;}else{$('#photoPreview').removeAttribute('src');}}
+$('#profileForm').addEventListener('submit',async e=>{e.preventDefault();try{const o=formObj(e.target);o.phone=checkPhone(o.phone);delete o.license_number;o.years_of_experience=Number(o.years_of_experience);o.specialization_id=Number(o.specialization_id);o.hospital_id=Number(o.hospital_id);const d=await api('/profile','PUT',o);state.profile=d.profile||state.profile;toast('Profile updated');await loadProfile()}catch(err){toast(err.message)}});
+$('#uploadPhoto').addEventListener('click',async()=>{const file=$('#photoFile').files[0];if(!file){toast('Choose a photo first');return}try{const p=await api('/profile/photo','POST',{filename:file.name,content_type:file.type});const headers=p.headers||{'Content-Type':file.type};const r=await fetch(p.upload_url,{method:'PUT',headers,body:file});if(!r.ok)throw new Error('S3 upload failed ('+r.status+'). Check bucket CORS and the upload URL expiry.');if($('#photoPreview').dataset.objectUrl)URL.revokeObjectURL($('#photoPreview').dataset.objectUrl);$('#photoPreview').dataset.objectUrl=URL.createObjectURL(file);$('#photoPreview').src=$('#photoPreview').dataset.objectUrl;await loadProfile();toast('Profile photo uploaded')}catch(err){toast(err.message)}});
+async function loadConsultations(){const d=await api('/consultation-types');state.consultations=d.consultation_types||[];const host=$('#consultTable');if(!state.consultations.length){host.innerHTML='<div class="empty">No consultation types yet.</div>'}else host.innerHTML=`<div class="table-wrap"><table><thead><tr><th>Name</th><th>Duration</th><th>Fee</th><th>Capacity</th><th>Status</th><th>Actions</th></tr></thead><tbody>${state.consultations.map(c=>`<tr><td><b>${esc(c.consultation_name)}</b></td><td>${esc(c.duration_minutes)} min</td><td>₹${esc(c.fee)}</td><td>${esc(c.slot_capacity)}</td><td><span class="pill ${c.is_active?'':'off'}">${c.is_active?'Active':'Inactive'}</span></td><td><button class="btn secondary small" data-edit-consult="${c.consultation_type_id}">Edit</button> ${c.is_active?(Number(c.active_availability_count)>0?`<button class="btn danger small" disabled title="You cannot deactivate this consultation type until its slots are deleted.">Deactivate</button><small class="note">You cannot deactivate this consultation type until its slots are deleted.</small>`:`<button class="btn danger small" data-deactivate-consult="${c.consultation_type_id}">Deactivate</button>`):'<span class="muted">Edit &amp; save to activate</span>'}</td></tr>`).join('')}</tbody></table></div>`;host.querySelectorAll('[data-edit-consult]').forEach(b=>b.onclick=()=>editConsult(Number(b.dataset.editConsult)));host.querySelectorAll('[data-deactivate-consult]').forEach(b=>b.onclick=()=>toggleConsult(Number(b.dataset.deactivateConsult)));$('#availabilityConsultation').innerHTML=state.consultations.filter(c=>c.is_active).map(c=>`<option value="${c.consultation_type_id}">${esc(c.consultation_name)} (${c.duration_minutes} min)</option>`).join('')||'<option value="">Add an active consultation first</option>';$('#overviewConsults').textContent=`${state.consultations.filter(c=>c.is_active).length} active consultation type(s)`}
+function editConsult(id){const c=state.consultations.find(x=>Number(x.consultation_type_id)===id);if(!c)return;const f=$('#consultForm');Object.entries(c).forEach(([k,v])=>{if(f.elements[k])f.elements[k].value=v});applyConsultationRule();f.elements.slot_capacity.value=c.slot_capacity;$('#consultFormTitle').textContent='Edit consultation type'}
+function clearConsult(){const f=$('#consultForm');f.reset();f.elements.consultation_type_id.value='';$('#consultFormTitle').textContent='Add consultation type';applyConsultationRule()}$('#cancelConsultEdit').onclick=clearConsult;
+function applyConsultationRule(){const name=$('#consultationName').value,rule=CONSULTATION_RULES[name],duration=$('#consultationDuration'),capacity=$('#consultationCapacity'),help=$('#capacityHelp');if(!rule){duration.value='';capacity.value='';capacity.min='1';capacity.max='1';capacity.readOnly=true;help.textContent='Select a consultation type first.';return}duration.value=rule.duration;capacity.min=rule.min;capacity.max=rule.max;capacity.value=rule.min;capacity.readOnly=rule.min===rule.max;help.textContent=rule.min===rule.max?'One patient per appointment.':'Health Camp supports 2–10 simultaneous bookings.'}
+$('#consultationName').addEventListener('change',applyConsultationRule);$('#consultationCapacity').addEventListener('input',()=>{const r=CONSULTATION_RULES[$('#consultationName').value];if(r&&r.min!==r.max){const n=Number($('#consultationCapacity').value);if(n<r.min)$('#consultationCapacity').setCustomValidity('Capacity must be at least 2');else if(n>r.max)$('#consultationCapacity').setCustomValidity('Capacity cannot exceed 10');else $('#consultationCapacity').setCustomValidity('')}});
+$('#consultForm').addEventListener('submit',async e=>{e.preventDefault();try{const o=formObj(e.target),id=o.consultation_type_id;delete o.consultation_type_id;o.duration_minutes=Number(o.duration_minutes);o.fee=Number(o.fee);o.slot_capacity=Number(o.slot_capacity);const rule=CONSULTATION_RULES[o.consultation_name];if(!rule||o.duration_minutes!==rule.duration||o.slot_capacity<rule.min||o.slot_capacity>rule.max)throw new Error('Consultation type, duration or capacity is invalid.');if(id)o.is_active=1;const wasInactive=id&&!(state.consultations.find(x=>Number(x.consultation_type_id)===Number(id))?.is_active);await api(id?'/consultation-types/'+id:'/consultation-types',id?'PUT':'POST',o);clearConsult();await loadConsultations();await loadAvailability();toast(wasInactive?'Consultation saved and activated':'Consultation saved')}catch(err){toast(err.message)}});
+async function toggleConsult(id){try{await api('/consultation-types/'+id,'DELETE');await loadConsultations();toast('Consultation deactivated')}catch(e){toast(e.message);try{await loadConsultations()}catch{}}}
+async function saveAvailability(patterns){
+  const home_timezone=$('#availabilityForm [name="home_timezone"]').value || state.homeTimezone || 'Asia/Kolkata';
+  await api('/availability','PUT',{timezone_name:home_timezone,patterns:patterns.map(p=>({
+    weekday:Number(p.weekday ?? (Number(p.day_of_week)-1)),start_time:p.start_time,end_time:p.end_time,
+    consultation_type_id:Number(p.consultation_type_id)
+  }))});
+}
+async function loadAvailability(){
+  const d=await api('/availability');
+  state.homeTimezone=d.timezone_name||d.home_timezone||d.availability_patterns?.[0]?.timezone_name||'Asia/Kolkata';
+  state.availability=d.availability_patterns||d.patterns||[];
+  const days=['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'];
+  const host=$('#availabilityTable');
+  if(!state.availability.length)host.innerHTML='<div class="empty">No availability patterns yet.</div>';
+  else host.innerHTML=`<div class="table-wrap"><table><thead><tr><th>Day</th><th>Hours</th><th>Consultation</th><th>Timezone</th><th>Actions</th></tr></thead><tbody>${state.availability.map((a,i)=>{
+    const c=state.consultations.find(x=>Number(x.consultation_type_id)===Number(a.consultation_type_id));
+    return `<tr><td>${days[Number(a.weekday)]||a.weekday}</td><td>${esc(String(a.start_time).slice(0,5))}–${esc(String(a.end_time).slice(0,5))}${a.last_slot_end&&a.last_slot_end!==String(a.end_time).slice(0,5)?`<small class="note">last slot ends ${esc(a.last_slot_end)}</small>`:''}</td><td>${esc(c?.consultation_name||a.consultation_type_id)}</td><td>${esc(state.homeTimezone)}</td><td><button class="btn secondary small" data-edit-avail="${i}">Edit</button> <button class="btn danger small" data-delete-avail="${i}">Remove</button></td></tr>`
+  }).join('')}</tbody></table></div>`;
+  host.querySelectorAll('[data-edit-avail]').forEach(b=>b.onclick=()=>editAvailability(Number(b.dataset.editAvail)));
+  host.querySelectorAll('[data-delete-avail]').forEach(b=>b.onclick=()=>removeAvailability(Number(b.dataset.deleteAvail)));
+  $('#availabilityForm [name="home_timezone"]').value=state.homeTimezone;
+  if(!state.scheduleDateLoaded){$('#scheduleDate').value=todayInTimezone(state.homeTimezone);state.scheduleDateLoaded=true;}
+  $('#overviewAvailability').textContent=`${state.availability.length} recurring weekly pattern(s)`;
+}
+function editAvailability(index){
+  const a=state.availability[index];if(!a)return;
+  const f=$('#availabilityForm');
+  f.elements.consultation_type_id.value=a.consultation_type_id;
+  f.elements.weekday.value=Number(a.weekday)+1;
+  f.elements.start_time.value=String(a.start_time).slice(0,5);
+  f.elements.end_time.value=String(a.end_time).slice(0,5);
+  f.elements.home_timezone.value=state.homeTimezone;
+  f.dataset.editIndex=String(index);
+  $('#availabilityFormTitle').textContent='Edit weekly availability';
+}
+function clearAvailability(){
+  const f=$('#availabilityForm');f.reset();delete f.dataset.editIndex;
+  f.elements.weekday.value='1';f.elements.start_time.value='09:00';f.elements.end_time.value='17:00';
+  f.elements.home_timezone.value=state.homeTimezone||'Asia/Kolkata';
+  $('#availabilityFormTitle').textContent='Add weekly availability';
+}
+$('#cancelAvailabilityEdit').onclick=clearAvailability;
+async function removeAvailability(index){
+  const a=state.availability[index];if(!a)return;
+  if(!confirm('Remove this recurring weekly availability pattern?'))return;
+  try{await api('/availability/'+a.availability_pattern_id,'DELETE');await loadAvailability();clearAvailability();await loadSchedule();toast('Availability pattern removed; slots refreshed')}
+  catch(e){toast(e.message)}
+}
+$('#availabilityForm').addEventListener('submit',async e=>{
+  e.preventDefault();
+  try{
+    const f=e.target,o=formObj(f),editIndex=f.dataset.editIndex;
+    const pattern={weekday:Number(o.weekday)-1,start_time:o.start_time,end_time:o.end_time,consultation_type_id:Number(o.consultation_type_id),timezone_name:o.home_timezone};
+    if(!pattern.consultation_type_id)throw new Error('Select an active consultation type first.');
+    if(pattern.weekday<0||pattern.weekday>6)throw new Error('Select a valid weekday.');
+    if(pattern.start_time>=pattern.end_time)throw new Error('End time must be later than start time.');
+    // Only the pattern being added/edited is sent, so other patterns (including ones
+    // whose consultation type is currently inactive) are never touched.
+    if(editIndex!==undefined){
+      const current=state.availability[Number(editIndex)];
+      await api('/availability/'+current.availability_pattern_id,'PUT',pattern);
+    }else{
+      await api('/availability','POST',pattern);
+    }
+    clearAvailability();await loadAvailability();await loadSchedule();toast('Availability saved; slots for the next 30 days were generated');
+  }catch(err){toast(err.message)}
+});
+async function loadBlackouts(){const d=await api('/blackouts');state.blackouts=d.blackouts||[];const host=$('#blackoutTable');if(!state.blackouts.length)host.innerHTML='<div class="empty">No blackout dates.</div>';else host.innerHTML=`<div class="table-wrap"><table><thead><tr><th>Date</th><th>Reason</th><th></th></tr></thead><tbody>${state.blackouts.map(b=>`<tr><td>${esc(String(b.blackout_date).slice(0,10))}</td><td>${esc(b.reason||'—')}</td><td><button class="btn danger small" data-remove-blackout="${b.blackout_id}">Remove</button></td></tr>`).join('')}</tbody></table></div>`;host.querySelectorAll('[data-remove-blackout]').forEach(b=>b.onclick=()=>removeBlackout(Number(b.dataset.removeBlackout)))}
+$('#blackoutForm').addEventListener('submit',async e=>{e.preventDefault();try{const o=formObj(e.target);const r=await api('/blackouts','POST',o);e.target.reset();await loadBlackouts();await loadSchedule();toast((r.appointments_cancelled?`Blackout date added. ${r.appointments_cancelled} appointment(s) cancelled and refunded in full.`:'Blackout date added. Slots for that day were removed.')+(r.waitlist_patients_removed?` ${r.waitlist_patients_removed} waitlisted patient(s) removed and notified.`:''))}catch(err){toast(err.message)}});
+async function removeBlackout(id){if(!confirm('Remove this blackout date? Slots for that day will be created again from your weekly availability.'))return;try{await api('/blackouts/'+id,'DELETE');await loadBlackouts();toast('Blackout date removed. Eligible future slots will refresh automatically.')}catch(e){toast(e.message)}}
+function addDays(iso,n){const d=new Date(iso+'T00:00:00Z');d.setUTCDate(d.getUTCDate()+n);return d.toISOString().slice(0,10)}
+function mondayOf(iso){const d=new Date(iso+'T00:00:00Z');d.setUTCDate(d.getUTCDate()-((d.getUTCDay()+6)%7));return d.toISOString().slice(0,10)}
+function fmtDay(iso,opts){return new Date(iso+'T00:00:00Z').toLocaleDateString([],{timeZone:'UTC',...opts})}
+const DAY_NOTE={BLACKOUT:'Blackout day',NO_AVAILABILITY:'No weekly availability set',NOT_MATERIALISED:'Slots not generated yet',NO_SLOTS:'No slots',PAST:'Past date'};
+const STATUS_LABEL={CONFIRMED:'Confirmed',RESCHEDULING:'Rescheduling',COMPLETED:'Completed',NO_SHOW:'No-show',CANCELLED_BY_PATIENT:'Cancelled by patient',CANCELLED_BY_DOCTOR:'Cancelled by you'};
+/* Status dropdown of every appointment: Confirmed / Completed / No-show / Cancelled.
+   Options that make no sense yet are disabled (Completed and No-show before the start, Cancel after the end).
+   A cancelled appointment is shown as a locked dropdown: its refund was already issued. */
+function statusControl(a){
+ const cancelled=a.status==='CANCELLED_BY_PATIENT'||a.status==='CANCELLED_BY_DOCTOR';
+ const start=new Date(a.scheduled_start_utc),end=new Date(a.scheduled_end_utc),now=new Date();
+ const opts=cancelled?[[a.status,STATUS_LABEL[a.status]]]:[
+  ['CONFIRMED','Confirmed',false],
+  ['COMPLETED','Completed',start>now],
+  ['NO_SHOW','No-show',start>now],
+  ['CANCELLED','Cancelled',a.status==='CONFIRMED'&&end<=now]];
+ const html=opts.map(([v,l,off])=>`<option value="${v}"${v===a.status?' selected':''}${off?' disabled':''}>${l}</option>`).join('');
+ return `<select class="appt-status" data-appt="${esc(a.appointment_id)}" data-current="${esc(a.status)}"${cancelled?' disabled title="Cancelled appointments are final: the refund was already recorded"':''} aria-label="Appointment status">${html}</select>`;
+}
+function slotCard(slot,appointments,tz){
+ const start=new Date(slot.start_time_utc||slot.start_at_utc),end=new Date(slot.end_time_utc||slot.end_at_utc);
+ const zone=slot.timezone||slot.timezone_name||tz||'Asia/Kolkata';
+ const fmt=t=>t.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',timeZone:zone});
+ const consultation=state.consultations.find(x=>Number(x.consultation_type_id)===Number(slot.consultation_type_id));
+ const booked=appointments.filter(a=>String(a.slot_id)===String(slot.slot_id));
+ const bookedNow=booked.filter(a=>a.status==='CONFIRMED').length;
+ const cancelled=slot.status==='CANCELLED';
+ const over=end<=new Date();
+ const full=!cancelled&&Number(slot.booked_count||0)>=Number(slot.capacity||0)&&Number(slot.capacity||0)>0;
+ let badge=cancelled?'CANCELLED':full?'FULL':slot.status,good=slot.status==='AVAILABLE'&&!full;
+ if(over&&!cancelled&&booked.length){
+  if(booked.some(a=>a.status==='CONFIRMED')){badge='AWAITING OUTCOME';good=false}
+  else if(booked.some(a=>a.status==='COMPLETED')){badge='COMPLETED';good=true}
+  else if(booked.every(a=>a.status==='NO_SHOW')){badge='NO-SHOW';good=false}
+  else{badge='CANCELLED';good=false}
+ }
+ const patients=booked.length?`<details open><summary>Patients (${booked.length})</summary>${booked.map(a=>`<div class="appt-row"><span class="who">${esc(a.first_name)} ${esc(a.last_name)}${a.phone?' · '+esc(a.phone):''}</span><span class="pill ${a.status==='CONFIRMED'||a.status==='COMPLETED'?'':'off'}">${esc(STATUS_LABEL[a.status]||a.status)}</span></div>`).join('')}</details>`:'';
+ const cancelBtn=!cancelled&&!over?`<div class="slot-actions"><button class="btn danger small" data-cancel-slot="${esc(slot.slot_id)}" data-booked="${bookedNow}">Cancel slot</button></div>`:'';
+ return `<div class="wslot ${cancelled?'cancelled':full?'full':''}"><strong>${fmt(start)} – ${fmt(end)}</strong><div class="meta">${esc(consultation?.consultation_name||slot.consultation_name||'Consultation')}</div><div class="meta">Booked ${esc(slot.booked_count||0)}/${esc(slot.capacity)}${held?` · ${esc(held)} held for waitlist`:''} · <span class="pill ${good?'':'off'}">${esc(badge)}</span></div>${patients}${cancelBtn}</div>`;
+}
+async function loadSchedule(){
+ if(!state.weekStart)state.weekStart=currentWeekStart();
+ if(state.viewMode==='day'&&!state.dayDate)state.dayDate=todayInTimezone(state.homeTimezone);
+ const day=state.viewMode==='day',start=day?state.dayDate:state.weekStart,end=day?state.dayDate:addDays(state.weekStart,6);
+ try{
+  const d=await api('/schedule?from='+encodeURIComponent(start)+'&to='+encodeURIComponent(end));
+  const days=d.days||[],tz=d.timezone||state.homeTimezone||'Asia/Kolkata',today=todayInTimezone(tz);
+  const total=days.reduce((n,x)=>n+(x.slots||[]).filter(s=>s.status!=='CANCELLED').length,0);
+  const patientsBooked=days.reduce((n,x)=>n+(x.appointments||[]).filter(a=>a.status==='CONFIRMED').length,0);
+  $('#weekTitle').textContent=day?fmtDay(start,{weekday:'long',day:'numeric',month:'long',year:'numeric'}):`Week of ${fmtDay(start,{day:'numeric',month:'short'})} – ${fmtDay(end,{day:'numeric',month:'short',year:'numeric'})}`;
+  $('#scheduleSlots').classList.toggle('single',day);
+  $('#scheduleSummary').textContent=`${total} slot(s) · ${patientsBooked} booked appointment(s) · ${tz}`;
+  const todayEntry=days.find(x=>x.date===today);
+  if(todayEntry)$('#overviewSchedule').textContent=todayEntry.status==='BLACKOUT'?'Blackout day':`${(todayEntry.slots||[]).length} slot(s) today`;
+  else if(!$('#overviewSchedule').textContent||$('#overviewSchedule').textContent==='—')$('#overviewSchedule').textContent=day?`Day ${start}`:`Week of ${start}`;
+  const host=$('#scheduleSlots');
+  host.innerHTML=days.map(day=>{
+   const slots=(day.slots||[]).slice().sort((a,b)=>String(a.start_time_utc||a.start_at_utc).localeCompare(String(b.start_time_utc||b.start_at_utc)));
+   const note=!slots.length?`<div class="day-empty">${esc(DAY_NOTE[day.status]||DAY_NOTE.NO_SLOTS)}${day.status==='BLACKOUT'&&day.blackout_reason?' · '+esc(day.blackout_reason):''}</div>`:(day.status==='BLACKOUT'?`<div class="day-empty">Blackout day${day.blackout_reason?' · '+esc(day.blackout_reason):''} (existing bookings shown)</div>`:'');
+   return `<div class="day-col ${day.date===today?'today':''} ${day.status==='BLACKOUT'?'blackout':''} ${day.status==='PAST'?'past':''}"><div class="day-head"><span>${esc(fmtDay(day.date,{weekday:'short'}))}</span><small>${esc(fmtDay(day.date,{day:'numeric',month:'short'}))}</small></div>${note}${slots.map(sl=>slotCard(sl,day.appointments||[],tz)).join('')}</div>`;
+  }).join('');
+  syncWeekNav();
+  host.querySelectorAll('[data-cancel-slot]').forEach(b=>b.onclick=()=>cancelSlot(b.dataset.cancelSlot,Number(b.dataset.booked)));
+ }catch(e){toast(e.message)}
+}
+async function cancelSlot(slotId,bookedCount){
+ const warn=bookedCount>0?`This slot has ${bookedCount} booked appointment(s). They will be cancelled and every patient gets a 100% refund.\n\n`:'';
+ if(!confirm(warn+'Cancel this slot? Patients will no longer be able to book it.'))return;
+ try{
+  const d=await api('/slots/'+encodeURIComponent(slotId),'DELETE');
+  await loadSchedule();
+  toast(d.affected_appointments?`Slot cancelled; ${d.affected_appointments} appointment(s) cancelled`:'Slot cancelled');
+  if(d.affected_appointments)alert('Slot cancelled.\n\n'+d.affected_appointments+' patient(s) have been refunded 100% of the fee.');
+ }catch(e){toast(e.message)}
+}
+function currentWeekStart(){return mondayOf(todayInTimezone(state.homeTimezone))}
+function showDay(v){if(!v){toast('Choose a date');return}state.viewMode='day';state.dayDate=v;state.weekStart=mondayOf(v);loadSchedule()}
+function shiftSchedule(n){
+ if(state.viewMode==='day'){state.dayDate=addDays(state.dayDate||todayInTimezone(state.homeTimezone),n);state.weekStart=mondayOf(state.dayDate);$('#scheduleDate').value=state.dayDate}
+ else{state.weekStart=addDays(state.weekStart||currentWeekStart(),n*7);$('#scheduleDate').value=state.weekStart}
+ loadSchedule()
+}
+function syncWeekNav(){
+ const day=state.viewMode==='day';
+ $('#showWeek').classList.toggle('hidden',!day);
+ $('#prevWeek').textContent=day?'◀ Previous day':'◀ Previous week';$('#nextWeek').textContent=day?'Next day ▶':'Next week ▶';
+ $('#prevWeek').setAttribute('aria-label',day?'Previous day':'Previous week');$('#nextWeek').setAttribute('aria-label',day?'Next day':'Next week');
+ $('#scheduleDate').removeAttribute('min');
+}
+$('#loadSchedule').onclick=()=>showDay($('#scheduleDate').value);
+$('#scheduleDate').addEventListener('change',()=>{if($('#scheduleDate').value)showDay($('#scheduleDate').value)});
+$('#prevWeek').onclick=()=>shiftSchedule(-1);$('#nextWeek').onclick=()=>shiftSchedule(1);
+$('#thisWeek').onclick=()=>{state.viewMode='week';state.weekStart=currentWeekStart();$('#scheduleDate').value=todayInTimezone(state.homeTimezone);loadSchedule()};
+$('#showWeek').onclick=()=>{state.viewMode='week';state.weekStart=mondayOf(state.dayDate||todayInTimezone(state.homeTimezone));loadSchedule()};
+
+/* ---------- appointments list + status changes ---------- */
+async function loadAppointments(){
+ const today=todayInTimezone(state.homeTimezone);
+ if(!$('#apptFrom').value)$('#apptFrom').value=addDays(today,-30);
+ if(!$('#apptTo').value)$('#apptTo').value=addDays(today,30);
+ const from=$('#apptFrom').value,to=$('#apptTo').value,status=$('#apptStatus').value;
+ if(from>to){toast('The From date must not be after the To date');return}
+ const params=new URLSearchParams({from,to});if(status)params.set('status',status);
+ try{
+  const d=await api('/appointments?'+params.toString());
+  const rows=(d.appointments||[]).slice().sort((a,b)=>String(a.scheduled_start_utc).localeCompare(String(b.scheduled_start_utc)));
+  $('#apptSummary').textContent=rows.length?`${rows.length} appointment(s)`:'No appointments match these filters.';
+  $('#apptTable').innerHTML=rows.length?`<div class="table-wrap"><table><thead><tr><th>When</th><th>Patient</th><th>Phone</th><th>Consultation</th><th>Status</th></tr></thead><tbody>${rows.map(a=>`<tr><td>${esc(new Date(a.scheduled_start_utc).toLocaleString([],{dateStyle:'medium',timeStyle:'short',timeZone:state.homeTimezone}))}</td><td>${esc(a.first_name)} ${esc(a.last_name)}</td><td>${esc(a.phone||'')}</td><td>${esc(a.consultation_name||'')}</td><td>${statusControl(a)}</td></tr>`).join('')}</tbody></table></div>`:'';
+ }catch(e){toast(e.message)}
+}
+$('#loadAppointments').onclick=loadAppointments;$('#apptStatus').onchange=loadAppointments;
+document.querySelector('.nav button[data-panel="appointments"]').addEventListener('click',loadAppointments);
+document.addEventListener('change',async e=>{
+ const sel=e.target.closest&&e.target.closest('select.appt-status');if(!sel)return;
+ const id=sel.dataset.appt,value=sel.value,current=sel.dataset.current;if(value===current)return;
+ const what={CONFIRMED:'set this appointment back to confirmed',COMPLETED:'mark this appointment as completed',NO_SHOW:'mark this patient as a no-show (no refund is given)',CANCELLED:'cancel this appointment.\n\nThe patient will receive a 100% refund, the seat becomes free again and this cannot be undone'}[value];
+ if(!confirm('Are you sure you want to '+what+'?')){sel.value=current;return}
+ sel.disabled=true;
+ try{
+  const d=await api('/appointments/'+encodeURIComponent(id)+'/outcome','POST',{outcome:value});
+  toast(d.message||'Status updated');
+  if(value==='CANCELLED')alert('Appointment cancelled.\n\nThe patient has been refunded 100% of the fee.');
+  await loadSchedule();
+  if($('#panel-appointments').classList.contains('active'))await loadAppointments();
+  if($('#panel-cancelled').classList.contains('active'))await loadCancelled();
+ }catch(err){toast(err.message);sel.disabled=false;sel.value=current}
+});
+/* Cancelled page: who cancelled, when, and what was refunded. */
+const money=v=>v==null?'—':Number(v).toFixed(2);
+async function loadCancelled(){
+ const today=todayInTimezone(state.homeTimezone);
+ if(!$('#canFrom').value)$('#canFrom').value=addDays(today,-90);
+ if(!$('#canTo').value)$('#canTo').value=addDays(today,90);
+ const from=$('#canFrom').value,to=$('#canTo').value;
+ if(from>to){toast('The From date must not be after the To date');return}
+ try{
+  const d=await api('/appointments?'+new URLSearchParams({from,to,status:'CANCELLED'}).toString());
+  const rows=(d.appointments||[]).slice().sort((a,b)=>String(b.scheduled_start_utc).localeCompare(String(a.scheduled_start_utc)));
+  $('#canSummary').textContent=rows.length?`${rows.length} cancelled appointment(s)`:'No cancelled appointments in this range.';
+  const fmt=v=>v?new Date(v).toLocaleString([],{dateStyle:'medium',timeStyle:'short',timeZone:state.homeTimezone}):'—';
+  $('#canTable').innerHTML=rows.length?`<div class="table-wrap"><table><thead><tr><th>Appointment</th><th>Patient</th><th>Consultation</th><th>Cancelled by</th><th>Cancelled on</th><th>Fee</th><th>Refund</th></tr></thead><tbody>${rows.map(a=>`<tr><td>${esc(fmt(a.scheduled_start_utc))}</td><td>${esc(a.first_name)} ${esc(a.last_name)}${a.phone?'<br><span class="muted">'+esc(a.phone)+'</span>':''}</td><td>${esc(a.consultation_name||'')}</td><td>${a.status==='CANCELLED_BY_DOCTOR'?'You':'Patient'}</td><td>${esc(fmt(a.cancelled_at))}</td><td>${money(a.fee)}</td><td>${a.refund?money(a.refund.amount)+' ('+Number(a.refund.percent)+'%)':'—'}</td></tr>`).join('')}</tbody></table></div>`:'';
+ }catch(e){toast(e.message)}
+}
+$('#loadCancelled').onclick=loadCancelled;
+document.querySelector('.nav button[data-panel="cancelled"]').addEventListener('click',loadCancelled);
+async function loadAll(){const tasks=[['profile',loadProfile],['consultations',loadConsultations],['availability',loadAvailability],['blackouts',loadBlackouts]];const results=await Promise.allSettled(tasks.map(([,fn])=>fn()));const failed=results.map((r,i)=>r.status==='rejected'?`${tasks[i][0]}: ${r.reason.message}`:null).filter(Boolean);if(!failed.length){try{await loadSchedule()}catch(e){failed.push(`schedule: ${e.message}`)}}state.lastErrors=failed;if(failed.length){setStatus('Some dashboard data could not be loaded: '+failed.join(' · '),'err');throw new Error(failed.join(' | '))}setStatus('Your doctor workspace is up to date.','ok')}
+function showLogin(message=''){ $('#appShell').classList.add('hidden');$('#loginScreen').classList.remove('hidden');$('#loginError').textContent=message; }
+async function initialise(){try{const r=await fetch('/bff/session',{credentials:'same-origin'});const d=await r.json();state.csrf=d.csrf_token||'';if(!d.authenticated){showLogin();return}$('#loginScreen').classList.add('hidden');$('#appShell').classList.remove('hidden');await loadAll()}catch(e){showLogin('Unable to connect to MediSlot. Please refresh the page.')}}
+$('#loginForm').addEventListener('submit',async e=>{e.preventDefault();const button=$('#loginButton');button.disabled=true;$('#loginError').textContent='';try{const r=await fetch('/bff/login',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRF-Token':state.csrf},body:JSON.stringify({email:$('#loginEmail').value.trim(),password:$('#loginPassword').value})});const d=await r.json();if(!r.ok)throw new Error(d.message||'Sign in failed');state.csrf=d.csrf_token;$('#loginPassword').value='';$('#loginScreen').classList.add('hidden');$('#appShell').classList.remove('hidden');await loadAll()}catch(err){$('#loginError').textContent=err.message}finally{button.disabled=false}});
+$('#showRegister').addEventListener('click',()=>{ $('#loginView').classList.add('hidden'); $('#registerView').classList.remove('hidden'); $('#registerError').textContent=''; });
+$('#backToLogin').addEventListener('click',()=>{ $('#registerView').classList.add('hidden'); $('#loginView').classList.remove('hidden'); $('#registerError').textContent=''; });
+$('#registerForm').addEventListener('submit',async e=>{e.preventDefault();const button=$('#registerButton');button.disabled=true;$('#registerError').textContent='';const form=e.target;const payload=Object.fromEntries(new FormData(form).entries());try{payload.phone=checkPhone(payload.phone)}catch(err){$('#registerError').textContent=err.message;button.disabled=false;return}
+payload.years_of_experience=Number(payload.years_of_experience);payload.specialization_id=Number(payload.specialization_id);payload.hospital_id=Number(payload.hospital_id);payload.license_number=payload.license_number.trim().toUpperCase();try{const r=await fetch('/bff/register',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRF-Token':state.csrf},body:JSON.stringify(payload)});let d={};try{d=await r.json()}catch{}if(!r.ok){const details=d.errors?Object.entries(d.errors).map(([k,v])=>`${k}: ${v}`).join('\n'):'';throw new Error(details||d.message||`Registration failed (${r.status})`)}form.reset();$('#registerView').classList.add('hidden');$('#loginView').classList.remove('hidden');$('#loginError').textContent='Registration successful! Please sign in with your new account.';$('#loginEmail').value=payload.email;$('#loginPassword').value='';}catch(err){$('#registerError').textContent=err.message}finally{button.disabled=false}});
+async function refreshCsrf(){try{const r=await fetch('/bff/session',{credentials:'same-origin'});const d=await r.json();state.csrf=d.csrf_token||''}catch{state.csrf=''}}
+$('#logoutButton').addEventListener('click',async()=>{try{await fetch('/bff/logout',{method:'POST',credentials:'same-origin',headers:{'X-CSRF-Token':state.csrf}})}finally{await refreshCsrf();state.profile=null;state.consultations=[];state.availability=[];state.blackouts=[];showLogin('You have been signed out.')}});
+$('#refreshAll').onclick=async()=>{try{await loadAll()}catch(e){setStatus(e.message,'err')}};
+applyConsultationRule();loadLookups().catch(lookupsFailed);initialise();
+})();
+</script><script>
+/* Show/hide password: adds an eye button to every password field. */
+(function () {
+  var EYE = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>';
+  var EYE_OFF = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.9 10.9 0 0 1 12 19c-7 0-11-7-11-7a19.8 19.8 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.9 10.9 0 0 1 12 4c7 0 11 7 11 7a19.9 19.9 0 0 1-3.17 4.19"/><path d="M14.12 14.12A3 3 0 1 1 9.88 9.88"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+  function enhance(input) {
+    if (input.dataset.pwToggle) return;
+    input.dataset.pwToggle = "1";
+    var wrap = document.createElement("span");
+    wrap.className = "pw-wrap";
+    input.parentNode.insertBefore(wrap, input);
+    wrap.appendChild(input);
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pw-toggle";
+    btn.setAttribute("aria-label", "Show password");
+    btn.setAttribute("aria-pressed", "false");
+    btn.innerHTML = EYE;
+    btn.addEventListener("click", function () {
+      var show = input.type === "password";
+      input.type = show ? "text" : "password";
+      btn.innerHTML = show ? EYE_OFF : EYE;
+      btn.setAttribute("aria-label", show ? "Hide password" : "Show password");
+      btn.setAttribute("aria-pressed", show ? "true" : "false");
+    });
+    wrap.appendChild(btn);
+  }
+  function scan() {
+    document.querySelectorAll('input[type="password"]').forEach(enhance);
+  }
+  scan();
+  new MutationObserver(scan).observe(document.body, { childList: true, subtree: true });
+})();
+</script>
+</body></html>

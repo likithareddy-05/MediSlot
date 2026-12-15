@@ -1,0 +1,808 @@
+name: MediSlot Infrastructure Deployment
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: medislot-infrastructure-${{ vars.ENVIRONMENT_NAME }}
+  cancel-in-progress: false
+
+jobs:
+  deploy-infrastructure:
+    name: Deploy MediSlot
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/feature'
+
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ENVIRONMENT_NAME: ${{ vars.ENVIRONMENT_NAME }}
+      ALARM_EMAIL: ${{ vars.ALARM_EMAIL }}
+      DB_BACKUP_RETENTION_DAYS: ${{ vars.DB_BACKUP_RETENTION_DAYS }}
+      NOTIFICATION_EMAIL: ${{ vars.NOTIFICATION_EMAIL }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate deployment configuration and files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for name in AWS_REGION ENVIRONMENT_NAME; do
+            if [[ -z "${!name:-}" || "${!name}" == "null" ]]; then
+              echo "::error::Missing GitHub repository variable: ${name}"
+              exit 1
+            fi
+          done
+
+          case "$ENVIRONMENT_NAME" in
+            dev|test|prod) ;;
+            *) echo "::error::ENVIRONMENT_NAME must be dev, test, or prod"; exit 1 ;;
+          esac
+
+          [[ "$AWS_REGION" == "ap-south-1" ]] || {
+            echo "::error::Set AWS_REGION repository variable to ap-south-1."
+            exit 1
+          }
+
+          test -n "${{ secrets.AWS_ROLE_ARN }}" || {
+            echo '::error::Missing AWS_ROLE_ARN secret'
+            exit 1
+          }
+
+          for file in \
+            infrastructure/network.yaml \
+            infrastructure/data.yaml \
+            infrastructure/security.yaml \
+            infrastructure/authentication.yaml \
+            infrastructure/schema-init.yaml \
+            infrastructure/dashboard.yaml \
+            infrastructure/workflows.yaml \
+            infrastructure/observability.yaml \
+            infrastructure/statemachines/reschedule-saga.asl.json \
+            scripts/ops.sh \
+            src/lambdas/auth/auth_handler.py \
+            src/lambdas/auth/register.py \
+            src/lambdas/auth/refresh.py \
+            src/lambdas/auth/logout.py \
+            src/lambdas/auth/authorizer.py \
+            src/lambdas/auth/profile.py \
+            src/lambdas/schema/schema_init.py \
+            src/lambdas/doctor/doctor_domain.py \
+            src/lambdas/doctor/slot_materializer.py \
+            src/lambdas/patient/patient_domain.py \
+            src/lambdas/patient/booking_domain.py \
+            src/lambdas/patient/waitlist_domain.py \
+            src/lambdas/workflows/reschedule_saga.py \
+            src/lambdas/workflows/notifications.py \
+            src/lambdas/shared/medislot_shared.py \
+            src/lambdas/requirements.txt \
+            database/schema.sql \
+            dashboard/app.py \
+            dashboard/doctor_dashboard.html \
+            dashboard/patient_dashboard.html \
+            dashboard/landing.html \
+            dashboard/requirements.txt \
+            tests/test_dst_materializer.py \
+            tests/test_slot_idempotency.py \
+            tests/test_booking_engine.py \
+            tests/test_reschedule_saga.py \
+            tests/test_waitlist.py \
+            tests/test_notifications.py \
+            tests/fakes_workflows.py \
+            tests/fakes_booking.py; do
+
+            test -f "$file" || {
+              echo "::error::Missing required file: $file"
+              exit 1
+            }
+          done
+
+      - name: Configure AWS credentials using GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity --region "$AWS_REGION"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Validate Python and run tests
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python -m pip install --upgrade pip
+          python -m pip install -r src/lambdas/requirements.txt
+          python -m pip install -r dashboard/requirements.txt
+
+          python -m compileall -q src/lambdas dashboard
+          python -m json.tool infrastructure/statemachines/reschedule-saga.asl.json >/dev/null
+          python -m unittest discover -s tests -v   # unit tests only; they use in-memory fakes and never touch the real database
+
+      - name: Validate CloudFormation templates
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for template in \
+            infrastructure/network.yaml \
+            infrastructure/data.yaml \
+            infrastructure/security.yaml \
+            infrastructure/authentication.yaml \
+            infrastructure/schema-init.yaml \
+            infrastructure/dashboard.yaml \
+            infrastructure/workflows.yaml \
+            infrastructure/observability.yaml; do
+
+            # Inline template bodies are limited to 51,200 bytes. Larger templates are
+            # validated from S3 once the artifact bucket exists (see the step after
+            # "Resolve deployment artifact bucket").
+            if [[ "$(wc -c < "$template")" -gt 51200 ]]; then
+              echo "Skipping inline validation of $template (over 51,200 bytes); validated from S3 later"
+              continue
+            fi
+
+            echo "Validating $template"
+
+            aws cloudformation validate-template \
+              --template-body "file://${template}" \
+              --region "$AWS_REGION" >/dev/null
+          done
+
+      - name: Deploy network, data and security stacks
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          deploy_stack() {
+            local stack="$1"
+            local template="$2"
+            shift 2
+
+            bash scripts/ops.sh clear-failed-create "$stack"
+            if ! aws cloudformation deploy \
+              --stack-name "$stack" \
+              --template-file "$template" \
+              --parameter-overrides "EnvironmentName=${ENVIRONMENT_NAME}" "$@" \
+              --capabilities CAPABILITY_NAMED_IAM \
+              --region "$AWS_REGION" \
+              --no-fail-on-empty-changeset; then
+              bash scripts/ops.sh stack-errors "$stack"
+              exit 1
+            fi
+          }
+
+          deploy_stack "medislot-${ENVIRONMENT_NAME}-network" infrastructure/network.yaml
+          # Optional repository variable ALARM_EMAIL subscribes an address to the operations alarm topic.
+          # Optional repository variable DB_BACKUP_RETENTION_DAYS (default 1, the free-tier maximum).
+          deploy_stack "medislot-${ENVIRONMENT_NAME}-data" infrastructure/data.yaml \
+            "AlarmEmail=${ALARM_EMAIL:-}" "DatabaseBackupRetentionDays=${DB_BACKUP_RETENTION_DAYS:-1}"
+          deploy_stack "medislot-${ENVIRONMENT_NAME}-security" infrastructure/security.yaml
+
+      - name: Ensure SSM configuration parameters exist
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # CloudFormation does not notice parameters that were deleted by hand,
+          # so "no changes to deploy" leaves them missing. Recreate any missing
+          # parameter here. Existing parameters are never overwritten.
+          PREFIX="/medislot/${ENVIRONMENT_NAME}"
+
+          stack_output() {
+            aws cloudformation describe-stacks \
+              --stack-name "medislot-${ENVIRONMENT_NAME}-data" \
+              --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue | [0]" \
+              --output text \
+              --region "$AWS_REGION"
+          }
+
+          ensure_param() {
+            local name="$1" value="$2" type="${3:-String}"
+            if aws ssm get-parameter --name "$name" --region "$AWS_REGION" >/dev/null 2>&1; then
+              echo "exists:  $name"
+            else
+              aws ssm put-parameter --name "$name" --value "$value" --type "$type" \
+                --region "$AWS_REGION" >/dev/null
+              echo "created: $name"
+            fi
+          }
+
+          DB_HOST="$(stack_output DatabaseEndpointAddress)"
+          DB_PORT="$(stack_output DatabaseEndpointPort)"
+          for v in "$DB_HOST" "$DB_PORT"; do
+            [[ -n "$v" && "$v" != "None" ]] || { echo "::error::Database endpoint outputs missing"; exit 1; }
+          done
+
+          ensure_param "$PREFIX/database/host" "$DB_HOST"
+          ensure_param "$PREFIX/database/port" "$DB_PORT"
+          ensure_param "$PREFIX/database/name" "medislot"
+          ensure_param "$PREFIX/database/username" "medislotadmin"
+
+          ensure_param "$PREFIX/auth/access-token-ttl-seconds" "900"
+          ensure_param "$PREFIX/auth/refresh-token-ttl-seconds" "604800"
+          ensure_param "$PREFIX/auth/bcrypt-work-factor" "12"
+          # NOTE: recreating this invalidates all issued tokens.
+          ensure_param "$PREFIX/auth/jwt-signing-secret" "$(openssl rand -base64 48 | tr -d '\n=' | tr '+/' '-_')" SecureString
+
+      - name: Resolve deployment artifact bucket
+        id: assets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          bucket="$(aws cloudformation describe-stacks \
+            --stack-name "medislot-${ENVIRONMENT_NAME}-data" \
+            --query "Stacks[0].Outputs[?OutputKey=='AssetsBucketName'].OutputValue | [0]" \
+            --output text \
+            --region "$AWS_REGION")"
+
+          [[ -n "$bucket" && "$bucket" != "None" ]] || {
+            echo '::error::AssetsBucketName output missing'
+            exit 1
+          }
+
+          echo "bucket=$bucket" >> "$GITHUB_OUTPUT"
+
+      - name: Validate large CloudFormation templates from S3
+        env:
+          ARTIFACT_BUCKET: ${{ steps.assets.outputs.bucket }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for template in infrastructure/*.yaml; do
+            [[ "$(wc -c < "$template")" -gt 51200 ]] || continue
+
+            key="artifacts/${GITHUB_SHA}/templates/$(basename "$template")"
+            echo "Validating $template from s3://${ARTIFACT_BUCKET}/${key}"
+
+            aws s3 cp "$template" "s3://${ARTIFACT_BUCKET}/${key}" --region "$AWS_REGION"
+            aws cloudformation validate-template \
+              --template-url "https://${ARTIFACT_BUCKET}.s3.${AWS_REGION}.amazonaws.com/${key}" \
+              --region "$AWS_REGION" >/dev/null
+          done
+
+      - name: Package and upload Lambda artifacts
+        env:
+          ARTIFACT_BUCKET: ${{ steps.assets.outputs.bucket }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p build/lambdas
+
+          package_lambda() {
+            local name="$1"
+            shift
+
+            local dir="build/${name}"
+            local zipfile="build/lambdas/${name}.zip"
+            local key="artifacts/${GITHUB_SHA}/${name}.zip"
+
+            rm -rf "$dir"
+            mkdir -p "$dir"
+
+            python -m pip install \
+              --only-binary=:all: \
+              -r src/lambdas/requirements.txt \
+              -t "$dir"
+
+            for source in "$@"; do
+              cp "src/lambdas/$source" "$dir/"   # e.g. doctor/doctor_domain.py -> flat in the zip
+            done
+
+            (cd "$dir" && zip -qr "../lambdas/${name}.zip" .)
+
+            aws s3 cp "$zipfile" \
+              "s3://${ARTIFACT_BUCKET}/${key}" \
+              --region "$AWS_REGION"
+          }
+
+          # Code is organised per role: auth/ (shared login), doctor/, patient/, workflows/, and ONE
+          # shared helper module (shared/medislot_shared.py) packaged next to every domain handler.
+          package_lambda auth auth/auth_handler.py auth/register.py auth/refresh.py auth/logout.py
+          package_lambda authorizer auth/authorizer.py
+          package_lambda profile auth/profile.py
+          package_lambda doctor-domain doctor/doctor_domain.py shared/medislot_shared.py
+          package_lambda slot-materializer doctor/slot_materializer.py shared/medislot_shared.py
+          package_lambda patient-domain patient/patient_domain.py shared/medislot_shared.py
+          # booking-domain.zip also runs the waitlist workers (waitlist_domain.seat_freed_handler / expiry_sweeper_handler)
+          package_lambda booking-domain patient/booking_domain.py patient/waitlist_domain.py shared/medislot_shared.py
+          # Milestone 6: reschedule saga task Lambda, notification consumer and reminder dispatcher
+          package_lambda workflows workflows/reschedule_saga.py workflows/notifications.py shared/medislot_shared.py
+
+          aws s3 cp infrastructure/statemachines/reschedule-saga.asl.json \
+            "s3://${ARTIFACT_BUCKET}/artifacts/${GITHUB_SHA}/statemachines/reschedule-saga.asl.json" \
+            --region "$AWS_REGION"
+
+          schema_dir=build/schema-init
+
+          rm -rf "$schema_dir"
+          mkdir -p "$schema_dir"
+
+          python -m pip install --only-binary=:all: PyMySQL -t "$schema_dir"
+
+          cp src/lambdas/schema/schema_init.py database/schema.sql "$schema_dir/"
+
+          (cd "$schema_dir" && zip -qr ../lambdas/schema-init.zip .)
+
+          aws s3 cp build/lambdas/schema-init.zip \
+            "s3://${ARTIFACT_BUCKET}/artifacts/${GITHUB_SHA}/schema-init.zip" \
+            --region "$AWS_REGION"
+
+      # The schema goes first so new tables and columns exist before the new code is live.
+      - name: Deploy and explicitly invoke schema initializer
+        env:
+          ARTIFACT_BUCKET: ${{ steps.assets.outputs.bucket }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          bash scripts/ops.sh clear-failed-create "medislot-${ENVIRONMENT_NAME}-schema-init"
+          if ! aws cloudformation deploy \
+            --stack-name "medislot-${ENVIRONMENT_NAME}-schema-init" \
+            --template-file infrastructure/schema-init.yaml \
+            --parameter-overrides \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+              "LambdaArtifactBucket=${ARTIFACT_BUCKET}" \
+              "SchemaInitLambdaS3Key=artifacts/${GITHUB_SHA}/schema-init.zip" \
+            --region "$AWS_REGION" \
+            --no-fail-on-empty-changeset; then
+            bash scripts/ops.sh stack-errors "medislot-${ENVIRONMENT_NAME}-schema-init"
+            exit 1
+          fi
+
+          aws lambda invoke \
+            --function-name "medislot-${ENVIRONMENT_NAME}-schema-init" \
+            --payload '{"confirm":"INITIALIZE_MEDISLOT_SCHEMA"}' \
+            --cli-binary-format raw-in-base64-out \
+            --region "$AWS_REGION" \
+            /tmp/schema-init-response.json > /tmp/schema-init-metadata.json
+
+          cat /tmp/schema-init-metadata.json
+          cat /tmp/schema-init-response.json
+
+          jq -e '(.FunctionError // null) == null' /tmp/schema-init-metadata.json >/dev/null
+          jq -e '.statusCode == 200' /tmp/schema-init-response.json >/dev/null
+
+      - name: Deploy authentication and doctor API
+        env:
+          ARTIFACT_BUCKET: ${{ steps.assets.outputs.bucket }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          bash scripts/ops.sh clear-failed-create "medislot-${ENVIRONMENT_NAME}-authentication"
+          if ! aws cloudformation deploy \
+            --stack-name "medislot-${ENVIRONMENT_NAME}-authentication" \
+            --template-file infrastructure/authentication.yaml \
+            --s3-bucket "$ARTIFACT_BUCKET" \
+            --s3-prefix "artifacts/${GITHUB_SHA}/templates" \
+            --parameter-overrides \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+              "LambdaArtifactBucket=${ARTIFACT_BUCKET}" \
+              "AuthLambdaS3Key=artifacts/${GITHUB_SHA}/auth.zip" \
+              "AuthorizerLambdaS3Key=artifacts/${GITHUB_SHA}/authorizer.zip" \
+              "ProfileLambdaS3Key=artifacts/${GITHUB_SHA}/profile.zip" \
+              "DoctorDomainLambdaS3Key=artifacts/${GITHUB_SHA}/doctor-domain.zip" \
+              "SlotMaterializerLambdaS3Key=artifacts/${GITHUB_SHA}/slot-materializer.zip" \
+              "PatientDomainLambdaS3Key=artifacts/${GITHUB_SHA}/patient-domain.zip" \
+              "BookingDomainLambdaS3Key=artifacts/${GITHUB_SHA}/booking-domain.zip" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --region "$AWS_REGION" \
+            --no-fail-on-empty-changeset; then
+            bash scripts/ops.sh stack-errors "medislot-${ENVIRONMENT_NAME}-authentication"
+            exit 1
+          fi
+
+      - name: Materialize initial rolling slot window
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws lambda invoke \
+            --function-name "medislot-${ENVIRONMENT_NAME}-slot-materializer" \
+            --payload '{}' \
+            --cli-binary-format raw-in-base64-out \
+            --region "$AWS_REGION" \
+            /tmp/slot-materializer-response.json > /tmp/slot-materializer-metadata.json
+
+          cat /tmp/slot-materializer-metadata.json
+          cat /tmp/slot-materializer-response.json
+
+          jq -e '(.FunctionError // null) == null' /tmp/slot-materializer-metadata.json >/dev/null
+          jq -e '.statusCode == 200' /tmp/slot-materializer-response.json >/dev/null
+
+      - name: Deploy workflows (reschedule saga, waitlist, notifications, scheduled jobs)
+        env:
+          ARTIFACT_BUCKET: ${{ steps.assets.outputs.bucket }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          bash scripts/ops.sh clear-failed-create "medislot-${ENVIRONMENT_NAME}-workflows"
+          if ! aws cloudformation deploy \
+            --stack-name "medislot-${ENVIRONMENT_NAME}-workflows" \
+            --template-file infrastructure/workflows.yaml \
+            --parameter-overrides \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+              "LambdaArtifactBucket=${ARTIFACT_BUCKET}" \
+              "WorkflowsLambdaS3Key=artifacts/${GITHUB_SHA}/workflows.zip" \
+              "BookingDomainLambdaS3Key=artifacts/${GITHUB_SHA}/booking-domain.zip" \
+              "DoctorDomainLambdaS3Key=artifacts/${GITHUB_SHA}/doctor-domain.zip" \
+              "RescheduleSagaDefinitionS3Key=artifacts/${GITHUB_SHA}/statemachines/reschedule-saga.asl.json" \
+              "NotificationEmail=${NOTIFICATION_EMAIL:-}" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --region "$AWS_REGION" \
+            --no-fail-on-empty-changeset; then
+            bash scripts/ops.sh stack-errors "medislot-${ENVIRONMENT_NAME}-workflows"
+            exit 1
+          fi
+
+      - name: Deploy observability (dashboard, alarms, budget)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          bash scripts/ops.sh clear-failed-create "medislot-${ENVIRONMENT_NAME}-observability"
+          if ! aws cloudformation deploy \
+            --stack-name "medislot-${ENVIRONMENT_NAME}-observability" \
+            --template-file infrastructure/observability.yaml \
+            --parameter-overrides "EnvironmentName=${ENVIRONMENT_NAME}" \
+            --region "$AWS_REGION" \
+            --no-fail-on-empty-changeset; then
+            bash scripts/ops.sh stack-errors "medislot-${ENVIRONMENT_NAME}-observability"
+            exit 1
+          fi
+
+          # Cost allocation: the Project / Environment tags must be activated once per account
+          # before AWS Budgets and Cost Explorer can filter on them (takes up to 24 hours).
+          aws ce update-cost-allocation-tags-status \
+            --cost-allocation-tags-status TagKey=Project,Status=Active TagKey=Environment,Status=Active \
+            --region us-east-1 >/dev/null 2>&1 \
+            && echo "Cost allocation tags Project and Environment are active" \
+            || echo "::warning::Could not activate the cost allocation tags (the deploy role needs ce:UpdateCostAllocationTagsStatus, or activate them once in the Billing console)."
+
+      - name: Package and upload dashboard
+        env:
+          ARTIFACT_BUCKET: ${{ steps.assets.outputs.bucket }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p build/dashboard/dashboard
+
+          cp dashboard/app.py \
+             dashboard/doctor_dashboard.html \
+             dashboard/patient_dashboard.html \
+             dashboard/landing.html \
+             dashboard/requirements.txt \
+             build/dashboard/dashboard/
+
+          (cd build/dashboard && zip -qr ../dashboard.zip dashboard)
+
+          aws s3 cp build/dashboard.zip \
+            "s3://${ARTIFACT_BUCKET}/artifacts/${GITHUB_SHA}/dashboard.zip" \
+            --region "$AWS_REGION"
+
+      - name: Resolve API Gateway base URL
+        id: api
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          url="$(aws cloudformation describe-stacks \
+            --stack-name "medislot-${ENVIRONMENT_NAME}-authentication" \
+            --query "Stacks[0].Outputs[?OutputKey=='RestApiBaseUrl'].OutputValue | [0]" \
+            --output text \
+            --region "$AWS_REGION")"
+
+          [[ "$url" == https://* ]] || {
+            echo '::error::RestApiBaseUrl output missing or invalid'
+            exit 1
+          }
+
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy dashboard on EC2
+        env:
+          ARTIFACT_BUCKET: ${{ steps.assets.outputs.bucket }}
+          API_BASE_URL: ${{ steps.api.outputs.url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          bash scripts/ops.sh clear-failed-create "medislot-${ENVIRONMENT_NAME}-dashboard"
+          if ! aws cloudformation deploy \
+            --stack-name "medislot-${ENVIRONMENT_NAME}-dashboard" \
+            --template-file infrastructure/dashboard.yaml \
+            --parameter-overrides \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+              "DashboardArtifactBucket=${ARTIFACT_BUCKET}" \
+              "DashboardArtifactS3Key=artifacts/${GITHUB_SHA}/dashboard.zip" \
+              "ApiBaseUrl=${API_BASE_URL}" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --region "$AWS_REGION" \
+            --no-fail-on-empty-changeset; then
+            bash scripts/ops.sh stack-errors "medislot-${ENVIRONMENT_NAME}-dashboard"
+            exit 1
+          fi
+
+      - name: Update dashboard files on existing EC2 instance
+        env:
+          ARTIFACT_BUCKET: ${{ steps.assets.outputs.bucket }}
+          DASHBOARD_KEY: artifacts/${{ github.sha }}/dashboard.zip
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          STACK_NAME="medislot-${ENVIRONMENT_NAME}-dashboard"
+
+          echo "Getting dashboard EC2 instance ID..."
+
+          INSTANCE_ID="$(aws cloudformation describe-stacks \
+            --stack-name "$STACK_NAME" \
+            --query "Stacks[0].Outputs[?OutputKey=='DashboardInstanceId'].OutputValue | [0]" \
+            --output text \
+            --region "$AWS_REGION")"
+
+          [[ -n "$INSTANCE_ID" && "$INSTANCE_ID" != "None" ]] || {
+            echo "::error::DashboardInstanceId output not found"
+            exit 1
+          }
+
+          echo "Dashboard instance: $INSTANCE_ID"
+
+          # A new, replaced or restarted instance needs a few minutes before the SSM agent
+          # registers ("None" until then). Wait up to 15 minutes instead of failing at once.
+          PING_STATUS="None"
+          for attempt in $(seq 1 45); do
+            PING_STATUS="$(aws ssm describe-instance-information \
+              --filters "Key=InstanceIds,Values=${INSTANCE_ID}" \
+              --query "InstanceInformationList[0].PingStatus" \
+              --output text \
+              --region "$AWS_REGION" 2>/dev/null || echo None)"
+            [[ "$PING_STATUS" == "Online" ]] && break
+            STATE="$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" \
+              --query "Reservations[0].Instances[0].State.Name" --output text \
+              --region "$AWS_REGION" 2>/dev/null || echo unknown)"
+            echo "Waiting for SSM (attempt ${attempt}/45): ping=${PING_STATUS}, ec2 state=${STATE}"
+            if [[ "$STATE" == "stopped" || "$STATE" == "terminated" || "$STATE" == "shutting-down" ]]; then
+              echo "::error::Dashboard instance is ${STATE}; start it or redeploy the dashboard stack."
+              exit 1
+            fi
+            sleep 20
+          done
+
+          [[ "$PING_STATUS" == "Online" ]] || {
+            echo "::error::EC2 did not register with Systems Manager within 15 minutes. Status: $PING_STATUS"
+            echo "::error::Check the instance role has AmazonSSMManagedInstanceCore, the instance has internet or SSM endpoints, and /var/log/cloud-init-output.log."
+            exit 1
+          }
+
+          REMOTE_SCRIPT=$(cat <<'REMOTE'
+          # AWS-RunShellScript executes Linux commands with /bin/sh.
+          # Use POSIX shell options here; pipefail is not supported by every /bin/sh.
+          set -eu
+
+          WORK_DIR=/tmp/medislot-dashboard-update
+          STAGING_DIR=/opt/medislot/dashboard.staging
+          BACKUP_DIR=/opt/medislot/dashboard.previous
+          TARGET_DIR=/opt/medislot/dashboard
+
+          # A freshly created instance reports SSM "Online" while its UserData
+          # (dnf update, package install, venv, systemd unit) is still running.
+          # Wait for cloud-init to finish before looking for those files.
+          echo '[0/6] Waiting for instance start-up (cloud-init) to finish'
+          if command -v cloud-init >/dev/null 2>&1; then
+            timeout 1500 cloud-init status --wait || echo "cloud-init status: exit $? (checked below)"
+          fi
+
+          echo '[1/6] Checking required commands and paths'
+          command -v aws
+          command -v unzip
+          command -v python3
+
+          # The virtualenv is normally created once by the instance start-up script
+          # (UserData in infrastructure/dashboard.yaml). If that script stopped early
+          # (for example the first artifact download failed) the venv is missing, so
+          # create it here instead of failing the whole deployment.
+          if [ ! -x /opt/medislot/.venv/bin/pip ]; then
+            echo 'Virtualenv /opt/medislot/.venv is missing - creating it'
+            ls -la /opt/medislot || true
+            mkdir -p /opt/medislot
+            python3 -m venv /opt/medislot/.venv
+            chown -R ec2-user:ec2-user /opt/medislot/.venv
+          fi
+          test -x /opt/medislot/.venv/bin/pip
+
+          # Without the systemd unit and nginx the instance start-up never finished;
+          # show why instead of failing later with "unit not found".
+          if [ ! -f /etc/systemd/system/medislot-dashboard.service ]; then
+            echo 'ERROR: medislot-dashboard.service is not installed - the instance start-up script did not finish.'
+            echo '--- last lines of /var/log/medislot-dashboard-setup.log ---'
+            tail -n 60 /var/log/medislot-dashboard-setup.log || true
+            echo 'Fix: replace the dashboard instance (redeploy the dashboard stack) so the start-up script runs again.'
+            exit 1
+          fi
+
+          echo '[2/6] Downloading dashboard artifact'
+          rm -rf "$WORK_DIR"
+          mkdir -p "$WORK_DIR/extracted"
+          aws s3 cp "s3://BUCKET_PLACEHOLDER/KEY_PLACEHOLDER" \
+            "$WORK_DIR/dashboard.zip" \
+            --region REGION_PLACEHOLDER
+
+          echo '[3/6] Validating dashboard ZIP contents'
+          unzip -tq "$WORK_DIR/dashboard.zip"
+          unzip -oq "$WORK_DIR/dashboard.zip" -d "$WORK_DIR/extracted"
+
+          test -f "$WORK_DIR/extracted/dashboard/app.py"
+          test -f "$WORK_DIR/extracted/dashboard/doctor_dashboard.html"
+          test -f "$WORK_DIR/extracted/dashboard/patient_dashboard.html"
+          test -f "$WORK_DIR/extracted/dashboard/landing.html"
+          test -f "$WORK_DIR/extracted/dashboard/requirements.txt"
+
+          echo '[4/6] Preparing staged dashboard files'
+          rm -rf "$STAGING_DIR" "$BACKUP_DIR"
+          mkdir -p "$STAGING_DIR"
+          cp -a "$WORK_DIR/extracted/dashboard/." "$STAGING_DIR/"
+          chown -R ec2-user:ec2-user "$STAGING_DIR"
+
+          echo '[5/6] Installing dashboard requirements'
+          /opt/medislot/.venv/bin/pip install -r "$STAGING_DIR/requirements.txt"
+
+          echo '[6/6] Replacing dashboard and restarting service'
+          if [ -d "$TARGET_DIR" ]; then
+            mv "$TARGET_DIR" "$BACKUP_DIR"
+          fi
+
+          if ! mv "$STAGING_DIR" "$TARGET_DIR"; then
+            if [ -d "$BACKUP_DIR" ]; then
+              mv "$BACKUP_DIR" "$TARGET_DIR"
+            fi
+            echo 'ERROR: Could not move staged dashboard into place.'
+            exit 1
+          fi
+
+          chown -R ec2-user:ec2-user "$TARGET_DIR"
+
+          if ! systemctl restart medislot-dashboard; then
+            echo 'ERROR: Dashboard service failed to restart; restoring previous dashboard.'
+            rm -rf "$TARGET_DIR"
+            if [ -d "$BACKUP_DIR" ]; then
+              mv "$BACKUP_DIR" "$TARGET_DIR"
+              systemctl restart medislot-dashboard || true
+            fi
+            systemctl status medislot-dashboard --no-pager || true
+            journalctl -u medislot-dashboard -n 60 --no-pager || true
+            exit 1
+          fi
+
+          if ! systemctl is-active --quiet medislot-dashboard; then
+            echo 'ERROR: Dashboard service is not active after restart.'
+            systemctl status medislot-dashboard --no-pager || true
+            journalctl -u medislot-dashboard -n 60 --no-pager || true
+            exit 1
+          fi
+
+          echo 'Dashboard update completed successfully.'
+          REMOTE
+          )
+
+          REMOTE_SCRIPT="${REMOTE_SCRIPT//BUCKET_PLACEHOLDER/$ARTIFACT_BUCKET}"
+          REMOTE_SCRIPT="${REMOTE_SCRIPT//KEY_PLACEHOLDER/$DASHBOARD_KEY}"
+          REMOTE_SCRIPT="${REMOTE_SCRIPT//REGION_PLACEHOLDER/$AWS_REGION}"
+
+          echo "Sending dashboard update command..."
+
+          COMMAND_ID="$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --parameters "$(jq -cn --arg script "$REMOTE_SCRIPT" '{commands:[$script]}')" \
+            --query "Command.CommandId" \
+            --output text \
+            --region "$AWS_REGION")"
+
+          echo "SSM Command ID: $COMMAND_ID"
+
+          echo "Waiting for dashboard update command..."
+
+          # 'aws ssm wait command-executed' gives up after ~100s, which is too
+          # short when the instance is still finishing its start-up script.
+          STATUS="Pending"
+          for _ in $(seq 1 240); do
+            STATUS="$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$INSTANCE_ID" \
+              --query Status \
+              --output text \
+              --region "$AWS_REGION" 2>/dev/null || echo Pending)"
+            case "$STATUS" in
+              Success|Failed|Cancelled|TimedOut|Cancelling) break ;;
+            esac
+            sleep 10
+          done
+
+          if [[ "$STATUS" == "Success" ]]; then
+            echo "SSM dashboard update completed."
+          else
+            echo "::error::SSM dashboard update failed. Retrieving EC2 output..."
+            aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$INSTANCE_ID" \
+              --region "$AWS_REGION" \
+              --query '{Status:Status,StatusDetails:StatusDetails,ResponseCode:ResponseCode,Stdout:StandardOutputContent,Stderr:StandardErrorContent}' \
+              --output json || true
+            exit 1
+          fi
+
+          aws ssm get-command-invocation \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$INSTANCE_ID" \
+            --query "StandardOutputContent" \
+            --output text \
+            --region "$AWS_REGION"
+
+      - name: Smoke test deployed API (read-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Writes nothing to the database: an unauthenticated call to a protected route must be refused.
+          # (No test in this repository calls the deployed API, so no test data is ever created.)
+          API_BASE_URL=$(aws cloudformation describe-stacks \
+            --stack-name "medislot-${ENVIRONMENT_NAME}-authentication" \
+            --query "Stacks[0].Outputs[?OutputKey=='RestApiBaseUrl'].OutputValue" \
+            --output text \
+            --region "$AWS_REGION")
+
+          for path in patients/me appointments patients/me/waitlists; do
+            CODE=$(curl -s -o /dev/null -w '%{http_code}' "${API_BASE_URL%/}/${path}")
+            echo "GET /${path} without a token -> HTTP ${CODE}"
+            [[ "$CODE" == "401" || "$CODE" == "403" ]] || {
+              echo "::error::Expected 401 or 403 for an unauthenticated call to /${path}, got ${CODE}"
+              exit 1
+            }
+          done
+
+      - name: Show deployment outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for stack in \
+            "medislot-${ENVIRONMENT_NAME}-authentication" \
+            "medislot-${ENVIRONMENT_NAME}-schema-init" \
+            "medislot-${ENVIRONMENT_NAME}-workflows" \
+            "medislot-${ENVIRONMENT_NAME}-observability" \
+            "medislot-${ENVIRONMENT_NAME}-dashboard"; do
+
+            echo "Outputs for $stack"
+
+            aws cloudformation describe-stacks \
+              --stack-name "$stack" \
+              --query 'Stacks[0].Outputs' \
+              --output table \
+              --region "$AWS_REGION"
+          done
+
+      - name: Drift detection (every stack should be IN_SYNC)
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Reporting only: a drift-check problem (e.g. a missing cloudformation:DetectStackDrift
+          # permission) must not turn a successful deployment red.
+          bash scripts/ops.sh drift-check || echo "::warning::Drift detection could not complete; run MediSlot Operations -> drift-check."

@@ -32,7 +32,7 @@ jobs:
   operate:
     name: ${{ inputs.operation }}
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/feature'
+    if: github.ref == 'refs/heads/feature' || github.ref == 'refs/heads/master'
     timeout-minutes: 120
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}

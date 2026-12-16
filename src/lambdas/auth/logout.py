@@ -24,6 +24,12 @@ REFRESH_TOKENS_TABLE = os.environ["REFRESH_TOKENS_TABLE"]
 
 refresh_tokens_table = dynamodb.Table(REFRESH_TOKENS_TABLE)
 
+# Logged-out access tokens are written to the same table as a denylist
+# entry: user_id = "JTI#<jti>", token_id = "DENYLIST". The authorizer
+# reads this entry on every request and rejects the token with 401.
+DENYLIST_PREFIX = "JTI#"
+DENYLIST_SORT_KEY = "DENYLIST"
+
 _jwt_secret = None
 
 
@@ -234,6 +240,28 @@ def revoke_refresh_token(refresh_token, user_id):
         raise
 
 
+def denylist_access_token(claims):
+    """
+    Put the access token's jti on the denylist.
+
+    JWTs are stateless, so they cannot be deleted. Instead the jti is
+    stored until the token's own expiry; DynamoDB TTL (expires_at)
+    then removes the entry, keeping the table small.
+    """
+    refresh_tokens_table.put_item(
+        Item={
+            "user_id": DENYLIST_PREFIX + str(claims["jti"]),
+            "token_id": DENYLIST_SORT_KEY,
+            "token_type": "DENYLIST",
+            "status": "REVOKED",
+            "revoked_user_id": str(claims["sub"]),
+            "role": str(claims["role"]),
+            "revoked_at": int(time.time()),
+            "expires_at": int(claims["exp"])
+        }
+    )
+
+
 def lambda_handler(event, context):
     """API Gateway Lambda handler for logout."""
     try:
@@ -253,55 +281,64 @@ def lambda_handler(event, context):
                 {"message": "Invalid or expired access token"}
             )
 
-        body_text = event.get("body")
-
-        if not body_text:
-            return response(
-                400,
-                {"message": "Request body is required"}
-            )
-
-        try:
-            body = (
-                json.loads(body_text)
-                if isinstance(body_text, str)
-                else body_text
-            )
-        except (json.JSONDecodeError, TypeError) as exc:
-            logger.warning(json.dumps({
-                "event": "logout_invalid_json",
-                "request_id": getattr(context, "aws_request_id", None),
-                "error_type": type(exc).__name__
-            }))
-            return response(
-                400,
-                {"message": "Request body must be valid JSON"}
-            )
-
-        if not isinstance(body, dict):
-            return response(
-                400,
-                {"message": "Request body must be a JSON object"}
-            )
-
-        refresh_token = body.get("refresh_token")
-
-        if (
-            not isinstance(refresh_token, str)
-            or not refresh_token.strip()
-            or len(refresh_token) > 4096
-        ):
-            return response(
-                400,
-                {"message": "A valid refresh_token is required"}
-            )
-
         user_id = claims["sub"]
 
-        # Delete the refresh-token record; access JWTs expire naturally.
-        revoke_refresh_token(refresh_token, user_id)
+        # The body is optional. If it carries a refresh_token, that
+        # token is revoked too, so no new access tokens can be issued.
+        body_text = event.get("body")
+        refresh_token = None
 
-        logger.info("Logout completed for user_id=%s", user_id)
+        if body_text:
+            try:
+                body = (
+                    json.loads(body_text)
+                    if isinstance(body_text, str)
+                    else body_text
+                )
+            except (json.JSONDecodeError, TypeError) as exc:
+                logger.warning(json.dumps({
+                    "event": "logout_invalid_json",
+                    "request_id": getattr(context, "aws_request_id", None),
+                    "error_type": type(exc).__name__
+                }))
+                return response(
+                    400,
+                    {"message": "Request body must be valid JSON"}
+                )
+
+            if not isinstance(body, dict):
+                return response(
+                    400,
+                    {"message": "Request body must be a JSON object"}
+                )
+
+            refresh_token = body.get("refresh_token")
+
+            if refresh_token is not None and (
+                not isinstance(refresh_token, str)
+                or not refresh_token.strip()
+                or len(refresh_token) > 4096
+            ):
+                return response(
+                    400,
+                    {"message": "A valid refresh_token is required"}
+                )
+
+        # 1. Denylist the access token so it gets 401 straight away.
+        denylist_access_token(claims)
+
+        # 2. Delete the refresh-token record so it cannot be refreshed.
+        if refresh_token:
+            revoke_refresh_token(refresh_token, user_id)
+
+        logger.info(json.dumps({
+            "event": "logout_completed",
+            "request_id": getattr(context, "aws_request_id", None),
+            "user_id": user_id,
+            "jti": claims["jti"],
+            "access_token_denylisted": True,
+            "refresh_token_revoked": bool(refresh_token)
+        }))
 
         return response(
             200,

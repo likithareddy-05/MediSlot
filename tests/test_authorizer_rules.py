@@ -12,7 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 TEMPLATE = (ROOT / "infrastructure" / "authentication.yaml").read_text()
 RULES = re.search(r"ROLE_ROUTE_RULES: '(\{.*?\})'", TEMPLATE).group(1)
 for key, value in {"AWS_DEFAULT_REGION": "ap-south-1", "AWS_ACCESS_KEY_ID": "t", "AWS_SECRET_ACCESS_KEY": "t",
-                   "JWT_SIGNING_SECRET_PARAMETER": "/x", "ROLE_ROUTE_RULES": RULES}.items():
+                   "JWT_SIGNING_SECRET_PARAMETER": "/x", "REFRESH_TOKENS_TABLE": "t",
+                   "ROLE_ROUTE_RULES": RULES}.items():
     os.environ[key] = value
 
 import aws_stubs  # noqa: E402,F401

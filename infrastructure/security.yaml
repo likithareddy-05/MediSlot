@@ -79,8 +79,9 @@ Resources:
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/medislot/${EnvironmentName}/database/name
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/medislot/${EnvironmentName}/database/username
 
-              # Refresh tokens are tracked in DynamoDB. Access JWTs are
-              # stateless and are not written to a denylist or allowlist.
+              # Refresh tokens are tracked in DynamoDB. On logout the access
+              # token's jti is written to the same table as a denylist entry
+              # (user_id = JTI#<jti>, token_id = DENYLIST), removed by TTL.
               - Sid: ManageRefreshTokenRecords
                 Effect: Allow
                 Action:
@@ -203,8 +204,8 @@ Resources:
 
   # --------------------------------------------------
   # JWT Authorizer execution role
-  # Validates JWTs statelessly. It does not read a
-  # revoked-token table or active-access-token table.
+  # Validates JWTs and reads the logout denylist
+  # (JTI#<jti> / DENYLIST items in the refresh-tokens table).
   # --------------------------------------------------
   AuthAuthorizerRole:
     Type: AWS::IAM::Role
@@ -236,6 +237,17 @@ Resources:
                   - ssm:GetParameter
                 Resource:
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/medislot/${EnvironmentName}/auth/jwt-signing-secret
+              # Read-only check of the logout denylist on every request.
+              - Sid: ReadLogoutDenylist
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                Resource:
+                  - !Sub
+                    - arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}
+                    - TableName:
+                        Fn::ImportValue:
+                          !Sub medislot-${EnvironmentName}-RefreshTokensTableName
       Tags:
         - Key: Project
           Value: MediSlot

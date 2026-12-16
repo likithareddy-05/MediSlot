@@ -13,6 +13,14 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 ssm = boto3.client("ssm")
+dynamodb = boto3.resource("dynamodb")
+
+# Logout writes the token's jti here (user_id = "JTI#<jti>",
+# token_id = "DENYLIST"). Every request is checked against it.
+REFRESH_TOKENS_TABLE = os.environ["REFRESH_TOKENS_TABLE"]
+DENYLIST_PREFIX = "JTI#"
+DENYLIST_SORT_KEY = "DENYLIST"
+
 JWT_SIGNING_SECRET_PARAMETER = os.environ[
     "JWT_SIGNING_SECRET_PARAMETER"
 ]
@@ -59,6 +67,31 @@ for route_pattern, required_roles in ROLE_ROUTE_RULES.items():
     ROLE_ROUTE_RULES[route_pattern] = required_roles
 
 _jwt_secret = None
+_auth_table = None
+
+
+def auth_table():
+    """Return the DynamoDB table that holds refresh tokens and the denylist."""
+    global _auth_table
+
+    if _auth_table is None:
+        _auth_table = dynamodb.Table(REFRESH_TOKENS_TABLE)
+
+    return _auth_table
+
+
+def is_token_revoked(token_id, now):
+    """True if logout put this jti on the denylist and it has not expired."""
+    item = auth_table().get_item(
+        Key={
+            "user_id": DENYLIST_PREFIX + token_id,
+            "token_id": DENYLIST_SORT_KEY
+        },
+        ConsistentRead=True
+    ).get("Item")
+
+    # DynamoDB TTL deletes lazily, so check expires_at here as well.
+    return bool(item) and int(item.get("expires_at", 0)) > now
 
 
 def get_jwt_secret():
@@ -156,6 +189,11 @@ def decode_access_token(token):
 
     if issued_at > now + 60:
         raise jwt.InvalidTokenError("Issued-at time is in the future")
+
+    # Logged out? The token is still signed and unexpired, but logout
+    # put its jti on the denylist, so it must be rejected with 401.
+    if is_token_revoked(token_id, now):
+        raise jwt.InvalidTokenError("token revoked (logged out)")
 
     return claims
 
@@ -315,10 +353,13 @@ def lambda_handler(event, context):
             claims
         )
 
-    except jwt.InvalidTokenError:
+    except jwt.InvalidTokenError as exc:
+        # API Gateway turns exactly "Unauthorized" into a 401 response.
         logger.info(json.dumps({
-            "event": "invalid_or_expired_access_token_rejected",
-            "request_id": request_id
+            "event": "authorization_rejected",
+            "request_id": request_id,
+            "status": 401,
+            "reason": f"{type(exc).__name__}: {exc}"
         }))
         raise Exception("Unauthorized")
 

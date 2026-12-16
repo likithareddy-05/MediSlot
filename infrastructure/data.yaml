@@ -97,6 +97,8 @@ Resources:
   # One user can have multiple active sessions.
   # Store a hash/identifier of the opaque refresh token, not the
   # raw token. expires_at is Unix epoch seconds for DynamoDB TTL.
+  # Logout also writes a denylist entry per access token here:
+  # user_id = "JTI#<jti>", token_id = "DENYLIST", expires_at = token exp.
   # ------------------------------------------------------------
 
   

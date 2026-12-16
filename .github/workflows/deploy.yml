@@ -15,8 +15,8 @@ jobs:
   deploy-infrastructure:
     name: Deploy MediSlot
     runs-on: ubuntu-latest
-    # Deploy only from these branches; any other branch shows the job as "skipped".
-    if: github.ref == 'refs/heads/feature' || github.ref == 'refs/heads/master'
+    # No branch condition: this workflow only runs when someone clicks "Run workflow",
+    # so it deploys whichever branch is chosen in the "Use workflow from" dropdown.
 
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}
@@ -28,6 +28,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Show which branch is being deployed
+        run: echo "Deploying ref ${{ github.ref }} at commit ${{ github.sha }}"
 
       - name: Validate deployment configuration and files
         shell: bash

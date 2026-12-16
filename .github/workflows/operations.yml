@@ -32,7 +32,8 @@ jobs:
   operate:
     name: ${{ inputs.operation }}
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/feature' || github.ref == 'refs/heads/master'
+    # No branch condition: this workflow only runs when someone clicks "Run workflow",
+    # so it runs on whichever branch is chosen in the "Use workflow from" dropdown.
     timeout-minutes: 120
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}

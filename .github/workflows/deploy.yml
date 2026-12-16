@@ -15,7 +15,8 @@ jobs:
   deploy-infrastructure:
     name: Deploy MediSlot
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/feature'
+    # Deploy only from these branches; any other branch shows the job as "skipped".
+    if: github.ref == 'refs/heads/feature' || github.ref == 'refs/heads/master'
 
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}

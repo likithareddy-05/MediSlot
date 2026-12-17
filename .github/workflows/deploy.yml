@@ -455,6 +455,13 @@ jobs:
             exit 1
           fi
 
+      # Every notification is published to ONE SNS topic. Without a CONFIRMED e-mail subscription
+      # nobody receives anything, and an unconfirmed subscription silently expires after 3 days.
+      # This step warns about both and re-sends the confirmation e-mail when it expired.
+      - name: Check notification e-mail subscription
+        shell: bash
+        run: bash scripts/ops.sh notifications-subscription
+
       - name: Deploy observability (dashboard, alarms, budget)
         shell: bash
         run: |

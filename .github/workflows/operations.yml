@@ -4,6 +4,8 @@ name: MediSlot Operations
 #   drift-check  every CloudFormation stack should report IN_SYNC
 #   dr-drill     measured RDS point-in-time and DynamoDB PITR restores into temporary copies
 #   teardown     delete every stack; then run "MediSlot Infrastructure Deployment" to redeploy from scratch
+#   notifications-check     find where booking / cancellation e-mails stop (EventBridge, SQS, dispatcher, SNS, subscription)
+#   notifications-redrive   send the notifications in the dead-letter queue again, after the cause was fixed
 on:
   workflow_dispatch:
     inputs:
@@ -15,6 +17,8 @@ on:
           - drift-check
           - dr-drill
           - teardown
+          - notifications-check
+          - notifications-redrive
       confirmation:
         description: "Only for teardown: type DELETE-medislot-<environment>"
         required: false

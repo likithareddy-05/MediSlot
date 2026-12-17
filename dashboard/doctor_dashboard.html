@@ -261,6 +261,9 @@ function slotCard(slot,appointments,tz){
  const consultation=state.consultations.find(x=>Number(x.consultation_type_id)===Number(slot.consultation_type_id));
  const booked=appointments.filter(a=>String(a.slot_id)===String(slot.slot_id));
  const bookedNow=booked.filter(a=>a.status==='CONFIRMED').length;
+ /* Seats counted in booked_count but with no live appointment are held for a waitlist offer. */
+ const live=booked.filter(a=>a.status==='CONFIRMED'||a.status==='RESCHEDULING').length;
+ const held=Math.max(0,Number(slot.booked_count||0)-live);
  const cancelled=slot.status==='CANCELLED';
  const over=end<=new Date();
  const full=!cancelled&&Number(slot.booked_count||0)>=Number(slot.capacity||0)&&Number(slot.capacity||0)>0;

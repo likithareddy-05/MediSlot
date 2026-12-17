@@ -280,6 +280,36 @@ class MaterialiserTests(DoctorHarness):
         self.assertEqual(again["created"], 0)
         self.assertEqual(self.slot(some)["booked_count"], 1)
 
+    def _first_slot_with_type(self):
+        dd.materialize_doctor(101, None, 14)
+        slot_id = sorted(i["slot_id"] for i in self.tables["slot_state"].all())[0]
+        return slot_id, int(self.slot(slot_id)["consultation_type_id"])
+
+    def test_capacity_change_reaches_existing_slots_even_when_booked(self):
+        # e.g. a Health Camp Session saved with capacity 2, later raised to 10
+        slot_id, type_id = self._first_slot_with_type()
+        self.assertEqual(self.book(201, slot_id)[0], 201)
+        self.rds.execute("UPDATE doctor_consultation_types SET slot_capacity = 10 WHERE doctor_id = 101 "
+                         "AND consultation_type_id = %s", (type_id,))
+        summary = dd.materialize_doctor(101, None, 14)
+        self.assertGreater(summary["resized"], 0)
+        slot = self.slot(slot_id)
+        self.assertEqual((slot["capacity"], slot["booked_count"]), (10, 1))
+        self.assertTrue(all(i["capacity"] == 10 for i in self.tables["slot_state"].all()
+                            if int(i["consultation_type_id"]) == type_id))
+
+    def test_capacity_is_never_lowered_below_the_seats_already_booked(self):
+        slot_id, type_id = self._first_slot_with_type()
+        self.rds.execute("UPDATE doctor_consultation_types SET slot_capacity = 3 WHERE doctor_id = 101 "
+                         "AND consultation_type_id = %s", (type_id,))
+        dd.materialize_doctor(101, None, 14)
+        for patient in (201, 202):
+            self.assertEqual(self.book(patient, slot_id)[0], 201)
+        self.rds.execute("UPDATE doctor_consultation_types SET slot_capacity = 1 WHERE doctor_id = 101 "
+                         "AND consultation_type_id = %s", (type_id,))
+        dd.materialize_doctor(101, None, 14)
+        self.assertEqual((self.slot(slot_id)["capacity"], self.slot(slot_id)["booked_count"]), (3, 2))
+
     def test_materialise_never_starts_before_today(self):
         result = shared.materialize_doctor_slots(self.rds.connect(), 101, TODAY - timedelta(days=5), 3)
         self.assertGreaterEqual(date.fromisoformat(result["start_date"]), TODAY)

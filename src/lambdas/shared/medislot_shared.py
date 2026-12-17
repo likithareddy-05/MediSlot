@@ -604,6 +604,19 @@ def sync_unbooked_slot(slot_id, pattern_id, fee):
                         {"#st": "status"}, "slot_sync")
 
 
+def sync_slot_capacity(slot_id, capacity):
+    """Give an AVAILABLE slot the doctor's current seat capacity (e.g. a Health Camp raised from 2 to 10).
+
+    Booked slots are updated too: seats already taken stay valid because the write is refused when
+    the new capacity would be below booked_count. Seat claims test `booked_count < capacity`
+    atomically, so a booking racing with this update can never overbook the slot.
+    """
+    return _update_slot(slot_id, "SET #cap = :c",
+                        "#st = :available AND booked_count <= :c",
+                        {":c": int(capacity), ":available": SLOT_AVAILABLE},
+                        {"#st": "status", "#cap": "capacity"}, "slot_capacity_sync")
+
+
 def delete_if_unbooked(slot_id, statuses):
     """Delete an empty slot whose status is one of `statuses`. Refuses when anybody holds a seat in it."""
     names = {"#st": "status"}
@@ -715,7 +728,7 @@ def _as_date(value):
 
 def materialize_doctor_slots(conn, doctor_id, start_day=None, days=30):
     """Create or refresh one doctor's slots for `days` days from start_day. Returns a summary dict."""
-    created = skipped = removed = restored = past_skipped = 0
+    created = skipped = removed = restored = past_skipped = resized = 0
     with conn.cursor() as cur:
         cur.execute(PATTERN_SQL, (doctor_id,))
         patterns = cur.fetchall()
@@ -771,6 +784,13 @@ def materialize_doctor_slots(conn, doctor_id, start_day=None, days=30):
                                 and (_int(current.get("availability_pattern_id"), None) != int(p["availability_pattern_id"])
                                      or str(money(current.get("fee"))) != str(money(p["fee"])))):
                             sync_unbooked_slot(slot_id, p["availability_pattern_id"], p["fee"])
+                        # A capacity change on the consultation type reaches slots generated earlier,
+                        # including ones that already hold bookings (never below the seats taken).
+                        if (current["status"] == SLOT_AVAILABLE
+                                and _int(current.get("capacity"), 1) != int(p["slot_capacity"])
+                                and _int(current.get("booked_count")) <= int(p["slot_capacity"])):
+                            if sync_slot_capacity(slot_id, p["slot_capacity"]):
+                                resized += 1
                     elif put_slot_if_absent(item):
                         created += 1
                     cursor_time += timedelta(minutes=duration)
@@ -784,10 +804,10 @@ def materialize_doctor_slots(conn, doctor_id, start_day=None, days=30):
 
     log_event("materialize_doctor_completed", logging.WARNING if skipped else logging.INFO, doctor_id=doctor_id,
               start_date=start_day.isoformat(), days=days, patterns=len(patterns), blackout_days=len(blackouts),
-              created=created, restored=restored, removed=removed, dst_wall_times_skipped=skipped,
+              created=created, restored=restored, resized=resized, removed=removed, dst_wall_times_skipped=skipped,
               past_times_skipped=past_skipped)
     return {"doctor_id": doctor_id, "start_date": start_day.isoformat(), "days": days,
-            "created": created, "restored": restored, "removed": removed,
+            "created": created, "restored": restored, "resized": resized, "removed": removed,
             "dst_wall_times_skipped": skipped, "past_times_skipped": past_skipped, "idempotent": True}
 
 
